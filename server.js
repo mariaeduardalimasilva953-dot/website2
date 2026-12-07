@@ -1,0 +1,1249 @@
+require('dotenv').config();
+
+const express = require('express');
+const crypto = require('crypto');
+const path = require('path');
+const { round, calculateFinancials } = require('./lib/calculations');
+const { naturalResponse } = require('./lib/ai-response');
+const { MAX_AUDIO_BYTES, audioExtension, hasAudioSignature, needsPortugueseTranslation } = require('./lib/audio-transcription');
+const { D1Client, D1Error } = require('./lib/d1-client');
+const { createRedisStateStore, RedisStateError } = require('./lib/upstash-state');
+const { jsPDF } = require('jspdf');
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '1mb' }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
+const d1 = new D1Client({
+  accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+  databaseId: process.env.CLOUDFLARE_D1_DATABASE_ID,
+  apiToken: process.env.CLOUDFLARE_API_TOKEN
+});
+// This adapter is asynchronous and sends every statement through D1's HTTP API.
+const db = {
+  prepare(sql) {
+    return {
+      get: (...params) => d1.first(sql, params),
+      all: (...params) => d1.all(sql, params),
+      run: (...params) => d1.run(sql, params)
+    };
+  }
+};
+const pendingState = createRedisStateStore({
+  url: process.env.UPSTASH_REDIS_REST_URL,
+  token: process.env.UPSTASH_REDIS_REST_TOKEN
+});
+
+function conversationTitle(message) {
+  const title = String(message || '').replace(/\s+/g, ' ').trim();
+  return title ? title.slice(0, 80) : 'Nova conversa';
+}
+
+async function migrateLegacyConversations(userId) {
+  const legacy = await db.prepare('SELECT id, role, content FROM conversations WHERE thread_id IS NULL ORDER BY id ASC LIMIT 1').get();
+  if (!legacy) return;
+  const firstUserMessage = legacy.role === 'user'
+    ? legacy.content
+    : (await db.prepare("SELECT content FROM conversations WHERE thread_id IS NULL AND role='user' ORDER BY id ASC LIMIT 1").get())?.content;
+  const threadId = crypto.randomUUID();
+  await d1.batch([
+    { sql: 'INSERT INTO ai_threads(id, user_id, title) VALUES (?, ?, ?)', params: [threadId, userId, conversationTitle(firstUserMessage)] },
+    { sql: 'UPDATE conversations SET thread_id=?, user_id=? WHERE thread_id IS NULL', params: [threadId, userId] }
+  ]);
+}
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password, stored) {
+  const [salt, hash] = stored.split(':');
+  if (!salt || !hash) return false;
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(derived, 'hex'));
+}
+
+function cookies(req) {
+  const out = {};
+  for (const part of (req.headers.cookie || '').split(';')) {
+    const index = part.indexOf('=');
+    if (index > -1) out[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim());
+  }
+  return out;
+}
+
+function sessionCookie(req, token, maxAge) {
+  const secure = process.env.VERCEL === '1' || req.secure;
+  return `lucro_session=${token}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
+}
+
+async function authRequired(req, res, next) {
+  try {
+    const token = cookies(req).lucro_session;
+    if (!token) return res.status(401).json({ error: 'Não autenticado' });
+    const session = await db.prepare('SELECT * FROM sessions WHERE token = ? AND expires_at > ?').get(token, Date.now());
+    if (!session) return res.status(401).json({ error: 'Sessão inválida ou expirada' });
+    req.user = await db.prepare('SELECT id, name, email, is_admin FROM users WHERE id = ?').get(session.user_id);
+    if (!req.user) return res.status(401).json({ error: 'Usuário não encontrado' });
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+function adminRequired(req, res, next) {
+  if (!req.user?.is_admin) return res.status(403).json({ error: 'Esta ação é exclusiva para administradores.' });
+  next();
+}
+
+async function redisCommand(command, args = []) {
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) return null;
+  try {
+    const response = await fetch(`${url}/${encodeURIComponent(command)}${args.length ? '/' + args.map(encodeURIComponent).join('/') : ''}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(2500)
+    });
+    if (!response.ok) return null;
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+async function redisGetJson(key) {
+  const response = await redisCommand('GET', [key]);
+  if (!response?.result) return null;
+  try { return JSON.parse(response.result); } catch { return null; }
+}
+
+async function redisSetJson(key, value, ttlSeconds = 60) {
+  await redisCommand('SET', [key, JSON.stringify(value), 'EX', String(ttlSeconds)]);
+}
+
+function mutationStateKey(id) {
+  return `lucro:pending:mutation:${id}`;
+}
+
+function bulkDeleteStateKey(id) {
+  return `lucro:pending:bulk-delete:${id}`;
+}
+
+function formatMoney(value) {
+  return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value || 0));
+}
+
+async function productFinancial(product) {
+  const costs = await db.prepare('SELECT * FROM costs WHERE product_id = ?').all(product.id);
+  const totalCost = costs.reduce((sum, cost) => sum + Number(cost.subtotal), 0);
+  const financial = calculateFinancials(totalCost, product.quantity, product.desired_margin, product.manual_price);
+  return {
+    ...product,
+    costs,
+    ...financial
+  };
+}
+
+async function getProducts() {
+  const products = await db.prepare(`
+    SELECT p.*, c.name AS category
+    FROM products p LEFT JOIN categories c ON c.id = p.category_id
+    WHERE p.deleted = 0
+  `).all();
+  return Promise.all(products.map(productFinancial));
+}
+
+async function ensureCategoryId(name) {
+  await db.prepare('INSERT INTO categories(name) VALUES (?) ON CONFLICT(name) DO NOTHING').run(name);
+  return (await db.prepare('SELECT id FROM categories WHERE name=?').get(name))?.id ?? null;
+}
+
+async function invalidateCache() {
+  await redisCommand('DEL', ['lucro:dashboard', 'lucro:products']);
+  const reportKeys = await redisCommand('KEYS', ['lucro:report:*']);
+  if (Array.isArray(reportKeys?.result) && reportKeys.result.length) {
+    await redisCommand('DEL', reportKeys.result);
+  }
+}
+
+app.get('/api/auth/status', async (req, res) => {
+  const user = await db.prepare('SELECT id, name, email, is_admin FROM users LIMIT 1').get();
+  res.json({ hasUser: Boolean(user), user: user || null });
+});
+
+app.post('/api/auth/setup', async (req, res, next) => {
+  const { name, email, password } = req.body;
+  if (!name || !email || typeof password !== 'string' || password.length < 8) {
+    return res.status(400).json({ error: 'Informe nome, e-mail válido e uma senha com pelo menos 8 caracteres.' });
+  }
+  if (await db.prepare('SELECT id FROM users LIMIT 1').get()) {
+    return res.status(403).json({ error: 'A conta principal já foi criada.' });
+  }
+  try {
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const token = crypto.randomBytes(32).toString('hex');
+    await d1.batch([
+      { sql: 'INSERT INTO users(name, email, password_hash, is_admin) VALUES (?, ?, ?, 1)', params: [String(name).trim(), normalizedEmail, hashPassword(password)] },
+      { sql: 'INSERT INTO sessions(token, user_id, expires_at) SELECT ?, id, ? FROM users WHERE email = ?', params: [token, Date.now() + 7 * 24 * 60 * 60 * 1000, normalizedEmail] }
+    ]);
+    res.setHeader('Set-Cookie', sessionCookie(req, token, 7 * 24 * 60 * 60));
+    res.status(201).json({ ok: true });
+  } catch (error) {
+    if (error instanceof D1Error) return next(error);
+    res.status(400).json({ error: 'Não foi possível criar a conta.' });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const { email, password } = req.body;
+  const user = await db.prepare('SELECT * FROM users WHERE email = ?').get(String(email || '').trim().toLowerCase());
+  if (!user || !verifyPassword(String(password || ''), user.password_hash)) {
+    return res.status(401).json({ error: 'E-mail ou senha inválidos.' });
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  await db.prepare('INSERT INTO sessions(token, user_id, expires_at) VALUES (?, ?, ?)')
+    .run(token, user.id, Date.now() + 7 * 24 * 60 * 60 * 1000);
+  res.setHeader('Set-Cookie', sessionCookie(req, token, 7 * 24 * 60 * 60));
+  res.json({ ok: true, user: { id: user.id, name: user.name, email: user.email, is_admin: user.is_admin } });
+});
+
+app.post('/api/auth/logout', authRequired, async (req, res) => {
+  const token = cookies(req).lucro_session;
+  await db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+  res.setHeader('Set-Cookie', sessionCookie(req, '', 0));
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', authRequired, (req, res) => {
+  res.json(req.user);
+});
+
+app.get('/api/categories', authRequired, async (req, res) => {
+  res.json(await db.prepare('SELECT * FROM categories ORDER BY name').all());
+});
+
+app.post('/api/categories', authRequired, async (req, res, next) => {
+  const name = String(req.body.name || '').trim();
+  if (!name) return res.status(400).json({ error: 'Nome da categoria obrigatório.' });
+  try {
+    const result = await db.prepare('INSERT INTO categories(name) VALUES (?)').run(name);
+    res.status(201).json(await db.prepare('SELECT * FROM categories WHERE id = ?').get(result.lastInsertRowid));
+  } catch (error) {
+    if (error instanceof D1Error) return next(error);
+    res.status(400).json({ error: 'Categoria já existente.' });
+  }
+});
+
+app.get('/api/dashboard', authRequired, async (req, res) => {
+  const products = await getProducts();
+  const categories = (await db.prepare('SELECT COUNT(*) AS count FROM categories').get()).count;
+  const totalCost = products.reduce((sum, p) => sum + p.totalCost, 0);
+  const potentialProfit = products.reduce((sum, p) => sum + p.totalProfit, 0);
+  const avgMargin = products.length ? products.reduce((sum, p) => sum + p.realMargin, 0) / products.length : 0;
+  const ranked = [...products].sort((a, b) => b.totalProfit - a.totalProfit);
+  res.json({
+    totalProducts: products.filter(p => !p.archived).length,
+    totalCategories: categories,
+    totalCost: round(totalCost),
+    potentialProfit: round(potentialProfit),
+    avgMargin: round(avgMargin),
+    mostProfitable: ranked.slice(0, 5),
+    leastProfitable: ranked.slice(-5).reverse(),
+    needPriceReview: products.filter(p => p.realMargin < p.desired_margin || p.realMargin < 10),
+    recent: [...products].sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 6),
+    costPriceSeries: products.map(p => ({ name: p.name, cost: p.unitCost, price: p.salePrice })),
+    marginDistribution: products.map(p => ({ name: p.name, margin: p.realMargin })),
+    activity: await db.prepare('SELECT * FROM activity ORDER BY id DESC LIMIT 12').all()
+  });
+});
+
+app.get('/api/products', authRequired, async (req, res) => {
+  let products = await getProducts();
+  const { search, category, sort, archived } = req.query;
+  if (search) {
+    const needle = String(search).toLowerCase();
+    products = products.filter(p => `${p.name} ${p.identifier} ${p.description || ''}`.toLowerCase().includes(needle));
+  }
+  if (category) products = products.filter(p => p.category === category);
+  if (archived === 'true') products = products.filter(p => p.archived);
+  if (archived === 'false') products = products.filter(p => !p.archived);
+  if (sort === 'cost') products.sort((a, b) => b.unitCost - a.unitCost);
+  if (sort === 'price') products.sort((a, b) => b.salePrice - a.salePrice);
+  if (sort === 'margin') products.sort((a, b) => b.realMargin - a.realMargin);
+  res.json(products);
+});
+
+app.post('/api/products/bulk-delete/prepare', authRequired, adminRequired, async (req, res) => {
+  const productIds = (await db.prepare('SELECT id FROM products ORDER BY id').all()).map(row => row.id);
+  if (!productIds.length) return res.json({ count: 0, confirmationId: null });
+
+  const confirmationId = crypto.randomUUID();
+  await pendingState.save(bulkDeleteStateKey(confirmationId), {
+    userId: req.user.id,
+    productIds,
+    expiresAt: Date.now() + 5 * 60 * 1000
+  }, 5 * 60);
+  res.json({ count: productIds.length, confirmationId });
+});
+
+app.get('/api/products/:id', authRequired, async (req, res) => {
+  const product = await db.prepare(`
+    SELECT p.*, c.name AS category FROM products p
+    LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ? AND p.deleted = 0
+  `).get(req.params.id);
+  if (!product) return res.status(404).json({ error: 'Produto não encontrado.' });
+  res.json(await productFinancial(product));
+});
+
+app.post('/api/products', authRequired, async (req, res, next) => {
+  const body = req.body;
+  const name = String(body.name || '').trim();
+  if (!name) return res.status(400).json({ error: 'Nome do produto obrigatório.' });
+  const quantity = Number(body.quantity);
+  const desiredMargin = Number(body.desired_margin);
+  if (!Number.isFinite(quantity) || quantity <= 0) return res.status(400).json({ error: 'Quantidade deve ser maior que zero.' });
+  if (!Number.isFinite(desiredMargin) || desiredMargin < 0 || desiredMargin >= 100) return res.status(400).json({ error: 'Margem deve estar entre 0% e menos de 100%.' });
+  const manualPrice = Number(body.manual_price ?? 0);
+  if (!Number.isFinite(manualPrice) || manualPrice < 0) return res.status(400).json({ error: 'Preço manual deve ser zero ou maior.' });
+  if (body.costs !== undefined && !Array.isArray(body.costs)) return res.status(400).json({ error: 'A lista de custos está inválida.' });
+  const costs = (body.costs || []).map(cost => ({
+    name: String(cost.name || 'Custo'),
+    category: String(cost.category || 'Outros'),
+    value: Number(cost.value),
+    quantity: Number(cost.quantity ?? 1),
+    unit: String(cost.unit || 'un')
+  }));
+  if (costs.some(cost => !Number.isFinite(cost.value) || cost.value < 0 || !Number.isFinite(cost.quantity) || cost.quantity <= 0)) {
+    return res.status(400).json({ error: 'Verifique o valor e a quantidade dos custos.' });
+  }
+  let categoryId = body.category_id ? Number(body.category_id) : null;
+  const categoryName = String(body.category || '').trim();
+  if (categoryName && !categoryId) {
+    categoryId = await ensureCategoryId(categoryName);
+  }
+  const identifier = body.identifier || `PRD-${String(Date.now()).slice(-8)}`;
+  try {
+    const newProduct = { identifier: String(identifier), name, description: body.description || null, category_id: categoryId, image_url: body.image_url || null, unit: body.unit || 'un', quantity, manual_price: manualPrice, desired_margin: desiredMargin, observations: body.observations || null };
+    const statements = [{
+      sql: `INSERT INTO products(identifier, name, description, category_id, image_url, unit, quantity, manual_price, desired_margin, observations)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [newProduct.identifier, newProduct.name, newProduct.description, newProduct.category_id, newProduct.image_url, newProduct.unit, newProduct.quantity, newProduct.manual_price, newProduct.desired_margin, newProduct.observations]
+    }];
+    for (const cost of costs) {
+      statements.push({
+        sql: `INSERT INTO costs(product_id, name, category, value, quantity, unit, subtotal)
+          SELECT id, ?, ?, ?, ?, ?, ? FROM products WHERE identifier = ?`,
+        params: [cost.name, cost.category, cost.value, cost.quantity, cost.unit, cost.value * cost.quantity, newProduct.identifier]
+      });
+    }
+    const totalCost = round(costs.reduce((sum, cost) => sum + cost.value * cost.quantity, 0));
+    statements.push({
+      sql: `INSERT INTO activity(product_id, operation, origin, previous_values, new_values, result)
+        SELECT id, 'product_created', 'manual', NULL, ?, 'sucesso' FROM products WHERE identifier = ?`,
+      params: [JSON.stringify({ ...newProduct, totalCost }), newProduct.identifier]
+    });
+    await d1.batch(statements);
+    const product = await db.prepare('SELECT * FROM products WHERE identifier = ?').get(newProduct.identifier);
+    await invalidateCache();
+    const withCategory = await db.prepare('SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id=p.category_id WHERE p.id=?').get(product.id);
+    res.status(201).json(await productFinancial(withCategory));
+  } catch (error) {
+    if (error instanceof D1Error) return next(error);
+    res.status(400).json({ error: 'Não foi possível criar o produto. Verifique o identificador e os dados.' });
+  }
+});
+
+app.put('/api/products/:id', authRequired, async (req, res) => {
+  const id = req.params.id;
+  const previous = await db.prepare('SELECT * FROM products WHERE id=?').get(id);
+  if (!previous) return res.status(404).json({ error: 'Produto não encontrado.' });
+  const body = req.body;
+  const quantity = body.quantity !== undefined ? Number(body.quantity) : Number(previous.quantity);
+  const margin = body.desired_margin !== undefined ? Number(body.desired_margin) : Number(previous.desired_margin);
+  const manualPrice = body.manual_price !== undefined ? Number(body.manual_price) : Number(previous.manual_price);
+  const name = body.name !== undefined ? String(body.name).trim() : previous.name;
+  if (!name) return res.status(400).json({ error: 'Nome do produto obrigatório.' });
+  if (!Number.isFinite(quantity) || quantity <= 0) return res.status(400).json({ error: 'Quantidade deve ser maior que zero.' });
+  if (!Number.isFinite(margin) || margin < 0 || margin >= 100) return res.status(400).json({ error: 'Margem deve estar entre 0% e menos de 100%.' });
+  if (!Number.isFinite(manualPrice) || manualPrice < 0) return res.status(400).json({ error: 'Preço manual deve ser zero ou maior.' });
+  if (body.costs !== undefined && !Array.isArray(body.costs)) return res.status(400).json({ error: 'A lista de custos está inválida.' });
+  const costs = body.costs?.map(cost => ({
+    name: String(cost.name || 'Custo'),
+    category: String(cost.category || 'Outros'),
+    value: Number(cost.value),
+    quantity: Number(cost.quantity ?? 1),
+    unit: String(cost.unit || 'un')
+  }));
+  if (costs?.some(cost => !Number.isFinite(cost.value) || cost.value < 0 || !Number.isFinite(cost.quantity) || cost.quantity <= 0)) {
+    return res.status(400).json({ error: 'Verifique o valor e a quantidade dos custos.' });
+  }
+  let categoryId = previous.category_id;
+  if (body.category !== undefined) {
+    const categoryName = String(body.category || '').trim();
+    if (!categoryName) categoryId = null;
+    else {
+      categoryId = await ensureCategoryId(categoryName);
+    }
+  } else if (body.category_id !== undefined) categoryId = body.category_id ? Number(body.category_id) : null;
+  const updatedFields = {
+    name,
+    description: body.description !== undefined ? body.description : previous.description,
+    category_id: categoryId,
+    image_url: body.image_url !== undefined ? body.image_url : previous.image_url,
+    unit: body.unit !== undefined ? body.unit : previous.unit,
+    quantity,
+    manual_price: manualPrice,
+    desired_margin: margin,
+    observations: body.observations !== undefined ? body.observations : previous.observations,
+    archived: body.archived !== undefined ? (body.archived ? 1 : 0) : previous.archived
+  };
+  const statements = [{
+    sql: `UPDATE products SET name=?, description=?, category_id=?, image_url=?, unit=?, quantity=?,
+      manual_price=?, desired_margin=?, observations=?, archived=?, updated_at=datetime('now') WHERE id=?`,
+    params: [updatedFields.name, updatedFields.description, updatedFields.category_id, updatedFields.image_url, updatedFields.unit, updatedFields.quantity, updatedFields.manual_price, updatedFields.desired_margin, updatedFields.observations, updatedFields.archived, id]
+  }];
+  if (costs) {
+    statements.push({ sql: 'DELETE FROM costs WHERE product_id=?', params: [id] });
+    for (const cost of costs) {
+      statements.push({
+        sql: `INSERT INTO costs(product_id,name,category,value,quantity,unit,subtotal) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        params: [id, cost.name, cost.category, cost.value, cost.quantity, cost.unit, cost.value * cost.quantity]
+      });
+    }
+  }
+  const existingCosts = costs || await db.prepare('SELECT * FROM costs WHERE product_id=?').all(id);
+  const costSnapshot = costs ? costs.map(cost => ({ ...cost, subtotal: cost.value * cost.quantity })) : existingCosts;
+  const activityValues = { ...previous, ...updatedFields, costs: costSnapshot, totalCost: round(costSnapshot.reduce((sum, cost) => sum + Number(cost.subtotal), 0)) };
+  statements.push({
+    sql: `INSERT INTO activity(product_id, operation, origin, previous_values, new_values, result)
+      VALUES (?, 'product_updated', 'manual', ?, ?, 'sucesso')`,
+    params: [id, JSON.stringify(previous), JSON.stringify(activityValues)]
+  });
+  await d1.batch(statements);
+  const updated = await db.prepare('SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id=p.category_id WHERE p.id=?').get(id);
+  await invalidateCache();
+  res.json(await productFinancial(updated));
+});
+
+app.post('/api/products/:id/duplicate', authRequired, async (req, res) => {
+  const source = await db.prepare('SELECT * FROM products WHERE id=? AND deleted=0').get(req.params.id);
+  if (!source) return res.status(404).json({ error: 'Produto não encontrado.' });
+  const identifier = `PRD-${String(Date.now()).slice(-8)}-${crypto.randomBytes(3).toString('hex')}`;
+  await d1.batch([
+    { sql: `INSERT INTO products(identifier,name,description,category_id,image_url,unit,quantity,manual_price,desired_margin,observations)
+      SELECT ?, name || ' (cópia)', description, category_id, image_url, unit, quantity, manual_price, desired_margin, observations
+      FROM products WHERE id=?`, params: [identifier, source.id] },
+    { sql: `INSERT INTO costs(product_id,name,category,value,quantity,unit,subtotal)
+      SELECT (SELECT id FROM products WHERE identifier=?), name, category, value, quantity, unit, subtotal FROM costs WHERE product_id=?`,
+    params: [identifier, source.id] },
+    { sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
+      SELECT id,'product_duplicated','manual',NULL,?,'sucesso' FROM products WHERE identifier=?`,
+    params: [JSON.stringify({ source_id: source.id }), identifier] }
+  ]);
+  const duplicate = await db.prepare('SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id=p.category_id WHERE p.identifier=?').get(identifier);
+  await invalidateCache();
+  res.status(201).json(await productFinancial(duplicate));
+});
+
+app.delete('/api/products/:id', authRequired, async (req, res) => {
+  const product = await db.prepare('SELECT * FROM products WHERE id=?').get(req.params.id);
+  if (!product) return res.status(404).json({ error: 'Produto não encontrado.' });
+  await d1.batch([
+    { sql: "UPDATE products SET deleted=1, updated_at=datetime('now') WHERE id=?", params: [req.params.id] },
+    { sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
+      VALUES (?,'product_deleted','manual',?,NULL,'sucesso')`, params: [req.params.id, JSON.stringify(product)] }
+  ]);
+  await invalidateCache();
+  res.json({ ok: true });
+});
+
+app.post('/api/products/bulk-delete/confirm/:id', authRequired, adminRequired, async (req, res) => {
+  const key = bulkDeleteStateKey(req.params.id);
+  const pending = await pendingState.read(key);
+  if (!pending || pending.expiresAt <= Date.now()) {
+    await pendingState.delete(key);
+    return res.status(410).json({ error: 'Esta confirmação expirou. Gere uma nova prévia.' });
+  }
+  if (pending.userId !== req.user.id) {
+    return res.status(404).json({ error: 'Confirmação não encontrada.' });
+  }
+
+  const consumed = await pendingState.consume(key);
+  if (!consumed || consumed.userId !== req.user.id || consumed.expiresAt <= Date.now()) {
+    return res.status(410).json({ error: 'Esta confirmação já foi utilizada ou expirou.' });
+  }
+  if (consumed.productIds.length !== pending.productIds.length ||
+    consumed.productIds.some((id, index) => id !== pending.productIds[index])) {
+    return res.status(409).json({ error: 'A prévia de exclusão mudou. Gere uma nova confirmação.' });
+  }
+  const productIds = pending.productIds;
+  try {
+    const deletedCount = productIds.length;
+    const ids = productIds.map(Number);
+    if (ids.some(id => !Number.isSafeInteger(id) || id < 1)) throw new Error('Invalid product snapshot');
+    const idList = ids.join(',');
+    const matchesPreview = `(SELECT COUNT(*) FROM products WHERE id IN (${idList})) = ${ids.length}`;
+    await d1.batch([
+      { sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
+        SELECT NULL,'products_bulk_deleted','manual',NULL,?,'sucesso' WHERE ${matchesPreview}`,
+      params: [JSON.stringify({ deletedCount })] },
+      { sql: `DELETE FROM costs WHERE product_id IN (${idList}) AND ${matchesPreview}` },
+      { sql: `DELETE FROM products WHERE id IN (${idList}) AND ${matchesPreview}` }
+    ]);
+    const remaining = await db.prepare(`SELECT COUNT(*) AS count FROM products WHERE id IN (${idList})`).get();
+    if (remaining.count !== 0) {
+      return res.status(409).json({ error: 'O catálogo mudou desde a prévia. Gere uma nova confirmação antes de excluir.' });
+    }
+  } catch (error) {
+    return res.status(503).json({ error: 'Não foi possível concluir a exclusão no armazenamento D1.' });
+  }
+
+  await invalidateCache();
+  res.json({ ok: true, deletedCount: productIds.length });
+});
+
+app.post('/api/products/bulk-delete/cancel/:id', authRequired, adminRequired, async (req, res) => {
+  const key = bulkDeleteStateKey(req.params.id);
+  const pending = await pendingState.read(key);
+  if (!pending || pending.userId !== req.user.id) return res.json({ ok: true });
+  await pendingState.delete(key);
+  res.json({ ok: true });
+});
+
+async function filterReportProducts(query) {
+  let products = await getProducts();
+  if (query.product) {
+    const needle = String(query.product).toLowerCase();
+    products = products.filter(p => p.name.toLowerCase().includes(needle) || String(p.id) === String(query.product));
+  }
+  if (query.category) products = products.filter(p => p.category === query.category);
+  if (query.from) products = products.filter(p => String(p.updated_at).slice(0, 10) >= String(query.from));
+  if (query.to) products = products.filter(p => String(p.updated_at).slice(0, 10) <= String(query.to));
+  if (query.minMargin !== undefined && query.minMargin !== '') products = products.filter(p => p.realMargin >= Number(query.minMargin));
+  if (query.maxMargin !== undefined && query.maxMargin !== '') products = products.filter(p => p.realMargin <= Number(query.maxMargin));
+  if (query.minCost !== undefined && query.minCost !== '') products = products.filter(p => p.totalCost >= Number(query.minCost));
+  if (query.maxCost !== undefined && query.maxCost !== '') products = products.filter(p => p.totalCost <= Number(query.maxCost));
+  if (query.profitability === 'positive') products = products.filter(p => p.totalProfit > 0);
+  if (query.profitability === 'negative') products = products.filter(p => p.totalProfit < 0);
+  return products;
+}
+
+async function buildReport(query) {
+  const cacheKey = `lucro:report:${JSON.stringify(query)}`;
+  const cached = await redisGetJson(cacheKey);
+  if (cached) return cached;
+
+  const products = await filterReportProducts(query);
+  const totalCost = round(products.reduce((sum, p) => sum + p.totalCost, 0));
+  const totalProfit = round(products.reduce((sum, p) => sum + p.totalProfit, 0));
+  const avgMargin = products.length ? round(products.reduce((sum, p) => sum + p.realMargin, 0) / products.length) : 0;
+  const ranked = [...products].sort((a, b) => b.totalProfit - a.totalProfit);
+
+  const eventRows = await db.prepare(`
+    SELECT id, product_id, operation, previous_values, new_values, created_at
+    FROM activity
+    WHERE operation IN ('product_created','product_updated')
+    ORDER BY created_at ASC, id ASC
+  `).all();
+  const parseValues = value => {
+    try { return value ? JSON.parse(value) : null; } catch { return null; }
+  };
+  const costEvolution = [];
+  const priceEvolution = [];
+  for (const event of eventRows) {
+    if (query.product && !String(event.product_id).includes(String(query.product))) continue;
+    const values = parseValues(event.new_values);
+    if (!values) continue;
+    const name = values.name || (await db.prepare('SELECT name FROM products WHERE id=?').get(event.product_id))?.name || 'Produto';
+    let costTotal = values.totalCost;
+    if (costTotal === undefined && Array.isArray(values.costSnapshot)) {
+      costTotal = values.costSnapshot.reduce((sum, cost) => sum + Number(cost.subtotal || 0), 0);
+    }
+    if (costTotal === undefined && Array.isArray(values.costs)) {
+      costTotal = values.costs.reduce((sum, cost) => sum + Number(cost.subtotal || Number(cost.value) * Number(cost.quantity || 1)), 0);
+    }
+    if (costTotal !== undefined) costEvolution.push({ date: event.created_at, name, value: round(costTotal) });
+
+    const price = values.salePrice ?? values.manual_price;
+    if (price !== undefined && Number(price) > 0) {
+      priceEvolution.push({ date: event.created_at, name, value: round(price) });
+    }
+  }
+
+  const report = {
+    generatedAt: new Date().toISOString(),
+    filters: query,
+    summary: {
+      productCount: products.length,
+      categoryCount: new Set(products.map(p => p.category).filter(Boolean)).size,
+      totalCost,
+      totalProfit,
+      avgMargin
+    },
+    products: products.map(p => ({
+      id: p.id,
+      name: p.name,
+      category: p.category || 'Sem categoria',
+      quantity: p.quantity,
+      unit: p.unit,
+      totalCost: p.totalCost,
+      unitCost: p.unitCost,
+      desiredMargin: p.desired_margin,
+      salePrice: p.salePrice,
+      suggestedPrice: p.suggestedPrice,
+      unitProfit: p.unitProfit,
+      totalProfit: p.totalProfit,
+      realMargin: p.realMargin,
+      markup: p.markup
+    })),
+    costReport: ranked.map(p => ({ name: p.name, totalCost: p.totalCost, unitCost: p.unitCost })),
+    profitabilityReport: ranked.map(p => ({ name: p.name, totalProfit: p.totalProfit, realMargin: p.realMargin })),
+    marginReport: [...products].sort((a, b) => b.realMargin - a.realMargin).map(p => ({ name: p.name, desiredMargin: p.desired_margin, realMargin: p.realMargin })),
+    costEvolution,
+    priceEvolution,
+    comparison: ranked.map(p => ({ name: p.name, cost: p.unitCost, price: p.salePrice, margin: p.realMargin, profit: p.totalProfit })),
+    activity: (await db.prepare(`
+      SELECT operation, origin, previous_values, new_values, result, created_at
+      FROM activity ORDER BY id DESC LIMIT 50
+    `).all()).map(row => ({
+      operation: row.operation,
+      origin: row.origin,
+      previousValues: parseValues(row.previous_values),
+      newValues: parseValues(row.new_values),
+      result: row.result,
+      createdAt: row.created_at
+    }))
+  };
+
+  await redisSetJson(cacheKey, report, 60);
+  return report;
+}
+
+app.get('/api/reports', authRequired, async (req, res) => {
+  try {
+    res.json(await buildReport(req.query));
+  } catch (error) {
+    res.status(error instanceof D1Error ? 503 : 500).json({
+      error: error instanceof D1Error
+        ? 'Armazenamento D1 indisponível. Não foi possível gerar o relatório.'
+        : 'Não foi possível gerar o relatório.'
+    });
+  }
+});
+
+app.get('/api/reports/export.csv', authRequired, async (req, res) => {
+  try {
+    const report = await buildReport(req.query);
+    const rows = [
+      ['Relatorio Geral de Produtos', new Date(report.generatedAt).toLocaleString('pt-BR')],
+      ['Produto', 'Categoria', 'Quantidade', 'Unidade', 'Custo total', 'Custo unitario', 'Preco', 'Margem desejada', 'Margem real', 'Lucro total', 'Markup'],
+      ...report.products.map(p => [p.name, p.category, p.quantity, p.unit, p.totalCost, p.unitCost, p.salePrice, p.desiredMargin, p.realMargin, p.totalProfit, p.markup])
+    ];
+    const csv = '\ufeff' + rows.map(row => row.map(value => `"${String(value ?? '').replaceAll('"', '""')}"`).join(';')).join('\r\n');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="relatorio-lucro.csv"');
+    res.send(csv);
+  } catch (error) {
+    res.status(error instanceof D1Error ? 503 : 500).json({
+      error: error instanceof D1Error
+        ? 'Armazenamento D1 indisponível. Não foi possível exportar o relatório.'
+        : 'Não foi possível exportar o relatório.'
+    });
+  }
+});
+
+app.get('/api/reports/export.pdf', authRequired, async (req, res) => {
+  try {
+    const report = await buildReport(req.query);
+    const pdf = new jsPDF({ unit: 'mm', format: 'a4' });
+    pdf.setProperties({ title: 'Relatório de lucratividade', subject: 'Relatório Lucro' });
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(18);
+    pdf.text('Lucro — Relatório de produtos', 14, 18);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(9);
+    pdf.text(`Gerado em ${new Date(report.generatedAt).toLocaleString('pt-BR')}`, 14, 25);
+    pdf.setFontSize(11);
+    pdf.text(`Produtos: ${report.summary.productCount}  |  Custo total: ${formatMoney(report.summary.totalCost)}  |  Lucro potencial: ${formatMoney(report.summary.totalProfit)}  |  Margem média: ${report.summary.avgMargin}%`, 14, 34);
+    let y = 45;
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(10);
+    pdf.text('Produto', 14, y);
+    pdf.text('Custo unit.', 72, y);
+    pdf.text('Preço', 105, y);
+    pdf.text('Margem', 132, y);
+    pdf.text('Lucro total', 158, y);
+    y += 6;
+    pdf.setFont('helvetica', 'normal');
+    for (const product of report.products) {
+      if (y > 280) {
+        pdf.addPage();
+        y = 18;
+      }
+      pdf.text(pdf.splitTextToSize(product.name, 52)[0] || '', 14, y);
+      pdf.text(formatMoney(product.unitCost), 72, y);
+      pdf.text(formatMoney(product.salePrice), 105, y);
+      pdf.text(`${product.realMargin}%`, 132, y);
+      pdf.text(formatMoney(product.totalProfit), 158, y);
+      y += 7;
+    }
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'attachment; filename="relatorio-lucro.pdf"');
+    res.send(Buffer.from(pdf.output('arraybuffer')));
+  } catch (error) {
+    res.status(error instanceof D1Error ? 503 : 500).json({
+      error: error instanceof D1Error
+        ? 'Armazenamento D1 indisponível. Não foi possível exportar o relatório.'
+        : 'Não foi possível exportar o relatório.'
+    });
+  }
+});
+
+app.get('/api/activity', authRequired, async (req, res) => {
+  res.json(await db.prepare('SELECT * FROM activity ORDER BY id DESC LIMIT 100').all());
+});
+
+const aiTools = [
+  { type: 'function', function: { name: 'list_products', description: 'Lista os produtos cadastrados.', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'get_product_details', description: 'Obtém detalhes financeiros de um produto.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' } } } } },
+  { type: 'function', function: { name: 'calculate_profit', description: 'Calcula lucro para uma quantidade.', parameters: { type: 'object', required: ['product_id'], properties: { product_id: { type: 'integer' }, quantity: { type: 'number' } } } } },
+  { type: 'function', function: { name: 'compare_products', description: 'Compara os produtos por custo e margem.', parameters: { type: 'object', properties: { product_ids: { type: 'array', items: { type: 'integer' } } } } } },
+  { type: 'function', function: { name: 'get_dashboard_data', description: 'Obtém indicadores do painel.', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'update_product', description: 'Atualiza nome, descrição, categoria, quantidade, preço ou margem de um produto após mostrar a prévia e receber confirmação.', parameters: { type: 'object', required: ['product_id', 'changes'], properties: { product_id: { type: 'integer' }, changes: { type: 'object' } } } } },
+  { type: 'function', function: { name: 'delete_product', description: 'Exclui logicamente um produto, exigindo confirmação.', parameters: { type: 'object', required: ['product_id'], properties: { product_id: { type: 'integer' } } } } },
+  { type: 'function', function: { name: 'create_product', description: 'Cria um produto, exigindo confirmação.', parameters: { type: 'object', required: ['name'], properties: { name: { type: 'string' }, description: { type: 'string' }, quantity: { type: 'number' }, desired_margin: { type: 'number' }, manual_price: { type: 'number' }, costs: { type: 'array' }, category: { type: 'string' }, unit: { type: 'string' } } } } }
+];
+
+async function findProduct(args) {
+  if (args.product_id) return db.prepare('SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id=p.category_id WHERE p.id=? AND p.deleted=0').get(args.product_id);
+  if (args.name) return db.prepare(`SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id=p.category_id
+    WHERE p.deleted=0 AND lower(p.name) LIKE ? LIMIT 1`).get(`%${String(args.name).toLowerCase()}%`);
+  return null;
+}
+
+async function executeReadonlyTool(name, args) {
+  if (name === 'list_products') return getProducts();
+  if (name === 'get_product_details') {
+    const product = await findProduct(args);
+    return product ? productFinancial(product) : { error: 'Produto não encontrado.' };
+  }
+  if (name === 'calculate_profit') {
+    const product = await findProduct(args);
+    if (!product) return { error: 'Produto não encontrado.' };
+    const financial = await productFinancial(product);
+    const quantity = args.quantity ? Number(args.quantity) : Number(product.quantity);
+    return { product: product.name, quantity, unitCost: financial.unitCost, salePrice: financial.salePrice, unitProfit: financial.unitProfit, totalProfit: round(financial.unitProfit * quantity) };
+  }
+  if (name === 'compare_products') {
+    let products = await getProducts();
+    if (args.product_ids?.length) products = products.filter(p => args.product_ids.includes(p.id));
+    return products.map(p => ({ id: p.id, name: p.name, unitCost: p.unitCost, salePrice: p.salePrice, realMargin: p.realMargin, totalProfit: p.totalProfit }));
+  }
+  if (name === 'get_dashboard_data') {
+    const products = await getProducts();
+    return {
+      totalProducts: products.filter(p => !p.archived).length,
+      totalCost: round(products.reduce((sum, p) => sum + p.totalCost, 0)),
+      potentialProfit: round(products.reduce((sum, p) => sum + p.totalProfit, 0)),
+      avgMargin: round(products.length ? products.reduce((sum, p) => sum + p.realMargin, 0) / products.length : 0)
+    };
+  }
+  return { error: 'Ferramenta desconhecida.' };
+}
+
+app.get('/api/ai/history', authRequired, async (req, res) => {
+  await migrateLegacyConversations(req.user.id);
+  const threadId = String(req.query.conversationId || '');
+  if (!threadId) return res.json([]);
+  const thread = await db.prepare('SELECT id FROM ai_threads WHERE id=? AND user_id=?').get(threadId, req.user.id);
+  if (!thread) return res.status(404).json({ error: 'Conversa não encontrada.' });
+  res.json(await db.prepare('SELECT * FROM conversations WHERE thread_id=? AND user_id=? ORDER BY id ASC')
+    .all(threadId, req.user.id));
+});
+
+app.get('/api/ai/conversations', authRequired, async (req, res) => {
+  await migrateLegacyConversations(req.user.id);
+  const items = await db.prepare(`
+    SELECT t.id, t.title, t.created_at, t.updated_at,
+      (SELECT c.content FROM conversations c WHERE c.thread_id=t.id AND c.user_id=t.user_id ORDER BY c.id DESC LIMIT 1) AS last_message
+    FROM ai_threads t
+    WHERE t.user_id=?
+    ORDER BY t.updated_at DESC, t.created_at DESC
+  `).all(req.user.id);
+  res.json(items);
+});
+
+app.delete('/api/ai/conversations/:id', authRequired, async (req, res) => {
+  const thread = await db.prepare('SELECT id FROM ai_threads WHERE id=? AND user_id=?').get(req.params.id, req.user.id);
+  if (!thread) return res.status(404).json({ error: 'Conversa não encontrada.' });
+
+  try {
+    await d1.batch([
+      { sql: 'DELETE FROM conversations WHERE thread_id=? AND user_id=?', params: [thread.id, req.user.id] },
+      { sql: 'DELETE FROM ai_threads WHERE id=? AND user_id=?', params: [thread.id, req.user.id] }
+    ]);
+  } catch {
+    return res.status(503).json({ error: 'Não foi possível excluir esta conversa do armazenamento D1.' });
+  }
+  res.json({ ok: true });
+});
+
+const maxAudioBytes = process.env.VERCEL === '1' ? 4 * 1024 * 1024 : MAX_AUDIO_BYTES;
+app.post('/api/ai/transcribe', authRequired, (req, res, next) => {
+  const maxAudioMegabytes = Math.floor(maxAudioBytes / (1024 * 1024));
+  express.raw({ type: '*/*', limit: maxAudioBytes })(req, res, error => {
+    if (!error) return next();
+    if (error.type === 'entity.too.large') {
+      return res.status(413).json({ error: `O áudio excede o limite de ${maxAudioMegabytes} MB neste ambiente.` });
+    }
+    return next(error);
+  });
+}, async (req, res) => {
+  const mimeType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const extension = audioExtension(mimeType);
+  if (!extension) return res.status(415).json({ error: 'Formato de áudio não compatível. Envie uma gravação WebM, MP4, OGG, WAV, MP3 ou FLAC.' });
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+    return res.status(400).json({ error: 'O áudio está vazio. Grave novamente e tente enviar.' });
+  }
+  if (req.body.length > maxAudioBytes) {
+    const maxAudioMegabytes = Math.floor(maxAudioBytes / (1024 * 1024));
+    return res.status(413).json({ error: `O áudio excede o limite de ${maxAudioMegabytes} MB neste ambiente.` });
+  }
+  if (!hasAudioSignature(mimeType, req.body)) {
+    return res.status(415).json({ error: 'O conteúdo enviado não parece ser um áudio válido. Grave novamente e tente enviar.' });
+  }
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey) return res.status(503).json({ error: 'A transcrição de áudio não está configurada.' });
+
+  try {
+    const form = new FormData();
+    form.append('file', new Blob([req.body], { type: mimeType }), `mensagem.${extension}`);
+    form.append('model', process.env.GROQ_TRANSCRIPTION_MODEL || 'whisper-large-v3-turbo');
+    form.append('response_format', 'verbose_json');
+    form.append('temperature', '0');
+    form.append('prompt', 'Mensagem de voz para Luxus, assistente pessoal de gestão de negócio. Transcreva no idioma falado e preserve fielmente nomes de produtos, valores em reais, quantidades, margens e percentuais.');
+
+    const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: form,
+      signal: AbortSignal.timeout(process.env.VERCEL === '1' ? 25000 : 45000)
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      if (response.status === 429) return res.status(503).json({ error: 'A transcrição está temporariamente ocupada. Tente novamente em instantes.' });
+      return res.status(502).json({ error: 'Não foi possível transcrever o áudio. Tente gravar novamente.' });
+    }
+    const transcript = typeof data?.text === 'string' ? data.text.trim() : '';
+    if (!transcript) return res.status(422).json({ error: 'Não consegui identificar uma fala nesse áudio. Tente gravar novamente em um local mais silencioso.' });
+    let translation = '';
+    if (needsPortugueseTranslation(data.language)) {
+      const translationResponse = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+          messages: [
+            { role: 'system', content: 'Traduza a mensagem do usuário para português do Brasil. Preserve fielmente nomes próprios, nomes de produtos, valores, moedas, quantidades, percentuais e a intenção. Retorne somente a tradução, sem introdução, aspas ou comentários.' },
+            { role: 'user', content: transcript }
+          ],
+          temperature: 0.1
+        }),
+        signal: AbortSignal.timeout(process.env.VERCEL === '1' ? 20000 : 30000)
+      });
+      const translated = await translationResponse.json().catch(() => null);
+      if (!translationResponse.ok) {
+        return res.status(502).json({ error: 'Não foi possível traduzir o áudio para português. Tente novamente.' });
+      }
+      translation = typeof translated?.choices?.[0]?.message?.content === 'string'
+        ? translated.choices[0].message.content.trim()
+        : '';
+      if (!translation) return res.status(502).json({ error: 'A tradução do áudio ficou vazia. Tente novamente.' });
+    }
+    return res.json({ transcript, translation, language: data.language || '' });
+  } catch {
+    return res.status(502).json({ error: 'O serviço de transcrição está indisponível. Tente novamente.' });
+  }
+});
+
+app.post('/api/ai/chat', authRequired, async (req, res) => {
+  const message = String(req.body.message || '').trim();
+  if (!message) return res.status(400).json({ error: 'Mensagem obrigatória.' });
+  const inputType = req.body.inputType === 'audio' ? 'audio' : 'text';
+  const originalTranscript = inputType === 'audio' && typeof req.body.originalTranscript === 'string'
+    ? req.body.originalTranscript.trim()
+    : null;
+  const translation = inputType === 'audio' && typeof req.body.translation === 'string'
+    ? req.body.translation.trim()
+    : null;
+  if (inputType === 'audio' && !originalTranscript) {
+    return res.status(400).json({ error: 'A transcrição original do áudio é obrigatória.' });
+  }
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey) return res.status(503).json({ error: 'A integração Groq não está configurada.' });
+
+  await migrateLegacyConversations(req.user.id);
+  let threadId = typeof req.body.conversationId === 'string' ? req.body.conversationId : '';
+  const newThread = !threadId;
+  if (threadId) {
+    const thread = await db.prepare('SELECT id FROM ai_threads WHERE id=? AND user_id=?').get(threadId, req.user.id);
+    if (!thread) return res.status(404).json({ error: 'Conversa não encontrada.' });
+  } else {
+    threadId = crypto.randomUUID();
+  }
+  const userMessageStatements = [];
+  if (newThread) {
+    userMessageStatements.push({
+      sql: 'INSERT INTO ai_threads(id, user_id, title) VALUES (?, ?, ?)',
+      params: [threadId, req.user.id, conversationTitle(message)]
+    });
+  }
+  userMessageStatements.push(
+    { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] },
+    { sql: `INSERT INTO conversations(role, content, thread_id, user_id, input_type, original_transcript, translation)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    params: ['user', message, threadId, req.user.id, inputType, originalTranscript, translation] }
+  );
+  await d1.batch(userMessageStatements);
+  const history = (await db.prepare('SELECT role, content FROM conversations WHERE thread_id=? AND user_id=? ORDER BY id DESC LIMIT 20')
+    .all(threadId, req.user.id)).reverse();
+  const messages = [
+    { role: 'system', content: 'Você é Luxus, o assistente pessoal de gestão do proprietário desta plataforma. Seja inteligente, confiável, profissional, eficiente e acolhedor. Converse exclusivamente em português do Brasil, em linguagem natural; entenda pedidos comuns sem exigir comandos especiais. Use apenas os dados e resultados das ferramentas fornecidas e consulte as ferramentas para responder sobre dados atuais. Nunca mostre JSON, nomes de ferramentas, argumentos, chamadas internas, IDs técnicos ou mensagens técnicas. Formate respostas em Markdown legível: comece com uma conclusão curta; para análises financeiras, mostre produto, custo unitário, preço atual, lucro por unidade e margem em uma lista organizada, destacando valores; para comparações, use uma tabela enxuta; explique o resultado em uma frase simples. Não invente valores e pergunte claramente quando faltar informação. Quando o usuário pedir uma criação, edição ou exclusão e houver dados suficientes, chame a ferramenta de alteração imediatamente para preparar uma prévia; a ferramenta apenas prepara a solicitação, não executa a alteração. A interface apresentará a prévia com os botões Confirmar e Cancelar, e somente o clique em Confirmar autoriza a operação. Nunca peça que o usuário digite “confirmo” nem aceite uma mensagem de chat como autorização. Não repita uma solicitação de alteração enquanto ela estiver aguardando confirmação.' },
+    ...history.map(row => ({ role: row.role === 'assistant' ? 'assistant' : 'user', content: row.content }))
+  ];
+
+  try {
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile', messages, tools: aiTools, tool_choice: 'auto', temperature: 0.2 }),
+      signal: AbortSignal.timeout(process.env.VERCEL === '1' ? 20000 : 30000)
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error?.message || 'Falha no serviço Groq.');
+    const choice = data.choices?.[0];
+    let assistantContent = choice?.message?.content || '';
+    const toolCalls = choice?.message?.tool_calls || [];
+    const confirmations = [];
+
+    if (toolCalls.length) {
+      messages.push({
+        role: 'assistant',
+        content: choice.message.content || null,
+        tool_calls: choice.message.tool_calls
+      });
+
+      for (const call of toolCalls) {
+        const name = call.function.name;
+        let args;
+        try { args = JSON.parse(call.function.arguments || '{}'); } catch { args = {}; }
+        if (['create_product', 'update_product', 'delete_product'].includes(name)) {
+          const target = name === 'update_product' || name === 'delete_product' ? await findProduct(args) : null;
+          if (name !== 'create_product' && !target) {
+            messages.push({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: JSON.stringify({ error: 'Produto não encontrado.' })
+            });
+            continue;
+          }
+          const id = crypto.randomUUID();
+          await pendingState.save(mutationStateKey(id), {
+            userId: req.user.id,
+            conversationId: threadId,
+            name,
+            args: structuredClone(args),
+            expiresAt: Date.now() + 10 * 60 * 1000
+          }, 10 * 60);
+          const targetData = target ? {
+            id: target.id,
+            name: target.name,
+            quantity: target.quantity,
+            desired_margin: target.desired_margin,
+            manual_price: target.manual_price,
+            salePrice: (await productFinancial(target)).salePrice,
+            category: target.category,
+            description: target.description
+          } : { name: args.name || 'Novo produto' };
+          confirmations.push({
+            id,
+            conversationId: threadId,
+            operation: name,
+            title: name === 'delete_product' ? 'Confirmar exclusão' : name === 'create_product' ? 'Confirmar criação' : 'Confirmar alteração',
+            target: targetData,
+            changes: name === 'delete_product' ? { exclusaoLogica: true } : (name === 'update_product' ? args.changes : args),
+            expiresAt: Date.now() + 10 * 60 * 1000
+          });
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: JSON.stringify({ status: 'awaiting_confirmation', operation: name })
+          });
+        } else {
+          const result = await executeReadonlyTool(name, args);
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: JSON.stringify(result)
+          });
+        }
+      }
+
+      if (!confirmations.length) {
+        const finalResponse = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+            messages,
+            temperature: 0.2
+          }),
+          signal: AbortSignal.timeout(process.env.VERCEL === '1' ? 20000 : 30000)
+        });
+        const finalData = await finalResponse.json();
+        if (!finalResponse.ok) throw new Error(finalData.error?.message || 'Falha ao interpretar o resultado.');
+        assistantContent = naturalResponse(finalData.choices?.[0]?.message?.content);
+      } else {
+        assistantContent = confirmations.map(item =>
+          item.operation === 'delete_product'
+            ? `Preparei a exclusão do produto ${item.target.name}. Confira o resumo abaixo.`
+            : item.operation === 'create_product'
+              ? `Preparei a criação do produto ${item.target.name}. Confira o resumo abaixo.`
+              : `Preparei a atualização do produto ${item.target.name}. Confira o resumo abaixo.`
+        ).join('\n');
+      }
+    }
+
+    assistantContent = naturalResponse(assistantContent);
+    await d1.batch([
+      { sql: 'INSERT INTO conversations(role, content, thread_id, user_id) VALUES (?, ?, ?, ?)', params: ['assistant', assistantContent, threadId, req.user.id] },
+      { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] }
+    ]);
+    res.json({ reply: assistantContent, confirmations, conversationId: threadId });
+  } catch (error) {
+    if (error instanceof D1Error) {
+      return res.status(503).json({ error: 'Não foi possível gravar a conversa no armazenamento D1.' });
+    }
+    if (error instanceof RedisStateError) {
+      return res.status(503).json({ error: 'Não foi possível preparar a confirmação no Upstash Redis. Tente novamente.' });
+    }
+    await d1.batch([
+      { sql: 'INSERT INTO conversations(role, content, thread_id, user_id) VALUES (?, ?, ?, ?)', params: ['assistant', 'Não foi possível processar a solicitação.', threadId, req.user.id] },
+      { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] }
+    ]);
+    res.status(502).json({ error: 'Não foi possível comunicar com o serviço de IA.' });
+  }
+});
+
+app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
+  const key = mutationStateKey(req.params.id);
+  const pending = await pendingState.read(key);
+  if (!pending || pending.expiresAt < Date.now()) {
+    await pendingState.delete(key);
+    return res.status(410).json({ error: 'Confirmação expirada ou operação inválida.' });
+  }
+  if (pending.userId !== req.user.id || req.body?.conversationId !== pending.conversationId) {
+    return res.status(404).json({ error: 'Confirmação não encontrada para esta conversa.' });
+  }
+  const conversation = await db.prepare('SELECT id FROM ai_threads WHERE id=? AND user_id=?').get(pending.conversationId, req.user.id);
+  if (!conversation) {
+    await pendingState.delete(key);
+    return res.status(404).json({ error: 'A conversa vinculada à confirmação não existe mais.' });
+  }
+  const consumed = await pendingState.consume(key);
+  if (!consumed || consumed.userId !== req.user.id || consumed.conversationId !== pending.conversationId) {
+    return res.status(410).json({ error: 'Esta confirmação já foi utilizada ou expirou.' });
+  }
+  try {
+    let result;
+    if (pending.name === 'delete_product') {
+      const product = await findProduct(pending.args);
+      if (!product) throw new Error('Produto não encontrado.');
+      await d1.batch([
+        { sql: "UPDATE products SET deleted=1, updated_at=datetime('now') WHERE id=?", params: [product.id] },
+        { sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
+          VALUES (?,'product_deleted','ia',?,NULL,'sucesso')`, params: [product.id, JSON.stringify(product)] }
+      ]);
+      result = { ok: true, name: product.name };
+    } else if (pending.name === 'update_product') {
+      const product = await findProduct(pending.args);
+      if (!product) throw new Error('Produto não encontrado.');
+      const changes = pending.args.changes || {};
+      const supportedChanges = new Set(['name', 'description', 'category', 'quantity', 'manual_price', 'desired_margin']);
+      if (Object.keys(changes).some(key => !supportedChanges.has(key))) throw new Error('Essa informação não pode ser alterada pelo assistente.');
+      const margin = changes.desired_margin !== undefined ? Number(changes.desired_margin) : Number(product.desired_margin);
+      const quantity = changes.quantity !== undefined ? Number(changes.quantity) : null;
+      const manualPrice = changes.manual_price !== undefined ? Number(changes.manual_price) : null;
+      if (!Number.isFinite(margin) || margin < 0 || margin >= 100) throw new Error('A margem deve ser entre 0% e menos de 100%.');
+      if (quantity !== null && (!Number.isFinite(quantity) || quantity <= 0)) throw new Error('A quantidade deve ser maior que zero.');
+      if (manualPrice !== null && (!Number.isFinite(manualPrice) || manualPrice < 0)) throw new Error('O preço deve ser zero ou maior.');
+      const name = changes.name === undefined ? null : String(changes.name).trim();
+      if (name !== null && !name) throw new Error('O nome do produto não pode ficar vazio.');
+      let categoryId = product.category_id;
+      const categoryChanged = changes.category !== undefined;
+      if (categoryChanged) {
+        const categoryName = changes.category == null ? '' : String(changes.category).trim();
+        if (!categoryName) categoryId = null;
+        else {
+          categoryId = await ensureCategoryId(categoryName);
+        }
+      }
+      const descriptionChanged = changes.description !== undefined;
+      const description = changes.description == null ? null : String(changes.description);
+      const costsSnapshot = await db.prepare('SELECT * FROM costs WHERE product_id=?').all(product.id);
+      const activityValues = {
+        ...product,
+        ...(name === null ? {} : { name }),
+        ...(descriptionChanged ? { description } : {}),
+        ...(categoryChanged ? { category_id: categoryId } : {}),
+        ...(quantity === null ? {} : { quantity }),
+        ...(manualPrice === null ? {} : { manual_price: manualPrice }),
+        desired_margin: margin,
+        costs: costsSnapshot,
+        totalCost: round(costsSnapshot.reduce((sum, cost) => sum + Number(cost.subtotal), 0))
+      };
+      await d1.batch([
+        { sql: `UPDATE products SET name=COALESCE(?, name), description=CASE WHEN ? THEN ? ELSE description END,
+          category_id=CASE WHEN ? THEN ? ELSE category_id END, quantity=COALESCE(?, quantity),
+          manual_price=COALESCE(?, manual_price), desired_margin=?, updated_at=datetime('now') WHERE id=?`,
+        params: [name, descriptionChanged ? 1 : 0, descriptionChanged ? description : null, categoryChanged ? 1 : 0, categoryId, quantity, manualPrice, margin, product.id] },
+        { sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
+          VALUES (?,'product_updated','ia',?,?, 'sucesso')`,
+        params: [product.id, JSON.stringify(product), JSON.stringify({ ...activityValues, ...changes })] }
+      ]);
+      result = { ok: true, name: changes.name || product.name };
+    } else if (pending.name === 'create_product') {
+      const args = pending.args;
+      const quantity = args.quantity === undefined ? 1 : Number(args.quantity);
+      const margin = args.desired_margin === undefined ? 30 : Number(args.desired_margin);
+      const manualPrice = args.manual_price === undefined ? 0 : Number(args.manual_price);
+      if (!String(args.name || '').trim()) throw new Error('Informe o nome do produto.');
+      if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(margin) || margin < 0 || margin >= 100) throw new Error('Quantidade ou margem inválida.');
+      if (!Number.isFinite(manualPrice) || manualPrice < 0) throw new Error('O preço deve ser zero ou maior.');
+      const costs = Array.isArray(args.costs) ? args.costs : [];
+      for (const cost of costs) {
+        const value = Number(cost.value ?? 0);
+        const costQuantity = Number(cost.quantity ?? 1);
+        if (!Number.isFinite(value) || value < 0 || !Number.isFinite(costQuantity) || costQuantity <= 0) throw new Error('Verifique os valores dos custos informados.');
+      }
+      let categoryId = null;
+      if (args.category) {
+        categoryId = await ensureCategoryId(String(args.category).trim());
+      }
+      const identifier = `PRD-${String(Date.now()).slice(-8)}-${crypto.randomBytes(3).toString('hex')}`;
+      const statements = [{
+        sql: `INSERT INTO products(identifier,name,description,category_id,unit,quantity,manual_price,desired_margin)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        params: [identifier, String(args.name).trim(), args.description || null, categoryId, args.unit || 'un', quantity, manualPrice, margin]
+      }];
+      for (const cost of costs) {
+        const value = Number(cost.value || 0);
+        const costQuantity = Number(cost.quantity || 1);
+        statements.push({
+          sql: `INSERT INTO costs(product_id,name,category,value,quantity,unit,subtotal)
+            SELECT id,?,?,?,?,?,? FROM products WHERE identifier=?`,
+          params: [cost.name || 'Custo', cost.category || 'Outros', value, costQuantity, cost.unit || 'un', value * costQuantity, identifier]
+        });
+      }
+      const costTotal = round(costs.reduce((sum, cost) => sum + Number(cost.value || 0) * Number(cost.quantity || 1), 0));
+      statements.push({
+        sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
+          SELECT id,'product_created','ia',NULL,?,'sucesso' FROM products WHERE identifier=?`,
+        params: [JSON.stringify({ ...args, totalCost: costTotal }), identifier]
+      });
+      await d1.batch(statements);
+      result = { ok: true, name: args.name };
+    }
+    await invalidateCache();
+    res.json(result);
+  } catch (error) {
+    if (error instanceof D1Error) {
+      return res.status(503).json({ error: 'Não foi possível aplicar a operação no armazenamento D1.' });
+    }
+    res.status(400).json({ error: error.message || 'Não foi possível executar a operação.' });
+  }
+});
+
+app.post('/api/ai/cancel/:id', authRequired, async (req, res) => {
+  const key = mutationStateKey(req.params.id);
+  const pending = await pendingState.read(key);
+  if (!pending) return res.status(404).json({ error: 'Confirmação não encontrada.' });
+  if (pending.userId !== req.user.id || req.body?.conversationId !== pending.conversationId) {
+    return res.status(404).json({ error: 'Confirmação não encontrada para esta conversa.' });
+  }
+  await pendingState.delete(key);
+  res.json({ ok: true });
+});
+
+app.get('/api/ai/status', authRequired, (req, res) => {
+  res.json({ configured: Boolean(process.env.GROQ_API_KEY) });
+});
+
+app.get('/api/integrations/status', authRequired, async (req, res) => {
+  const redisTest = await redisCommand('PING');
+  let d1Connected = false;
+  try {
+    d1Connected = (await d1.first('SELECT 1 AS ok'))?.ok === 1;
+  } catch {}
+  res.json({
+    redis: { configured: Boolean(process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN), connected: Boolean(redisTest) },
+    groq: { configured: Boolean(process.env.GROQ_API_KEY), modelConfigured: Boolean(process.env.GROQ_MODEL) },
+    cloudflareD1: { configured: d1.configured, connected: d1Connected }
+  });
+});
+
+app.use(express.static(path.join(__dirname, 'dist')));
+app.get('/*splat', (req, res, next) => {
+  if (req.path.startsWith('/api/')) return next();
+  res.sendFile(path.join(__dirname, 'dist', 'index.html'));
+});
+app.use((req, res) => res.status(404).json({ error: 'Rota não encontrada.' }));
+
+const port = Number(process.env.PORT || 3000);
+
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  const status = error instanceof D1Error || error instanceof RedisStateError ? 503 : 500;
+  const message = error instanceof D1Error
+    ? 'Armazenamento Cloudflare D1 indisponível. Tente novamente quando a conexão for restaurada.'
+    : error instanceof RedisStateError
+      ? 'Armazenamento temporário Upstash Redis indisponível. Tente novamente quando a conexão for restaurada.'
+      : 'Não foi possível concluir esta solicitação.';
+  res.status(status).json({ error: message });
+});
+
+async function start({ listenPort = port } = {}) {
+  await d1.batch([
+    'SELECT id, name, email, password_hash, is_admin, created_at FROM users LIMIT 0',
+    'SELECT token, user_id, expires_at FROM sessions LIMIT 0',
+    'SELECT id, name, created_at FROM categories LIMIT 0',
+    'SELECT id, identifier, name, description, category_id, image_url, unit, quantity, manual_price, desired_margin, observations, archived, deleted, created_at, updated_at FROM products LIMIT 0',
+    'SELECT id, product_id, name, category, value, quantity, unit, subtotal, created_at FROM costs LIMIT 0',
+    'SELECT id, product_id, operation, origin, previous_values, new_values, result, created_at FROM activity LIMIT 0',
+    'SELECT id, user_id, title, created_at, updated_at FROM ai_threads LIMIT 0',
+    'SELECT id, role, content, created_at, thread_id, user_id, input_type, original_transcript, translation FROM conversations LIMIT 0'
+  ].map(sql => ({ sql })));
+  return app.listen(listenPort, '0.0.0.0', () => {
+    console.log(`Lucro disponível em http://0.0.0.0:${listenPort}`);
+  });
+}
+
+if (require.main === module) {
+  start().catch(() => {
+    console.error('Inicialização cancelada: configure CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_D1_DATABASE_ID e CLOUDFLARE_API_TOKEN e verifique a conexão com Cloudflare D1.');
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { app, start, d1 };
