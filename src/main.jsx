@@ -1,4 +1,4 @@
-import React, { Component, useEffect, useRef, useState } from 'react';
+import React, { Component, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -419,7 +419,7 @@ function DeleteConversationDialog({ conversation, onCancel, onConfirm, loading, 
   </div>;
 }
 
-function AIChat({ conversationId, onConversationCreated, onConversationDeleted }) {
+function AIChat({ conversationId, onConversationCreated, onConversationDeleted, onProductsChanged, initialNotice, onNoticeDisplayed }) {
   const [history, setHistory] = useState([]);
   const [message, setMessage] = useState('');
   const [loading, setLoading] = useState(false);
@@ -431,6 +431,7 @@ function AIChat({ conversationId, onConversationCreated, onConversationDeleted }
   const [audioTranscribing, setAudioTranscribing] = useState(false);
   const [audioError, setAudioError] = useState('');
   const [confirmations, setConfirmations] = useState([]);
+  const [processingConfirmationId, setProcessingConfirmationId] = useState(null);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState('');
   const [historyAttempt, setHistoryAttempt] = useState(0);
@@ -453,7 +454,11 @@ function AIChat({ conversationId, onConversationCreated, onConversationDeleted }
     if (previousConversationId.current && previousConversationId.current !== (conversationId || '')) setConfirmations([]);
     previousConversationId.current = conversationId || '';
     api(`/api/ai/history?conversationId=${encodeURIComponent(conversationId || '')}`)
-      .then(data => { if (active) setHistory(data); })
+      .then(data => {
+        if (!active) return;
+        setHistory(data.length || !initialNotice ? data : [{ role: 'assistant', content: initialNotice }]);
+        if (initialNotice) onNoticeDisplayed();
+      })
       .catch(error => { if (active) setHistoryError(error.message); })
       .finally(() => { if (active) setHistoryLoading(false); });
     return () => { active = false; };
@@ -621,21 +626,34 @@ function AIChat({ conversationId, onConversationCreated, onConversationDeleted }
   };
   const formatDuration = seconds => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
   const confirm = async item => {
+    if (processingConfirmationId) return;
+    setProcessingConfirmationId(item.id);
     try {
       const result = await api(`/api/ai/confirm/${item.id}`, { method: 'POST', body: JSON.stringify({ conversationId: item.conversationId || conversationId }) });
       setConfirmations(c => c.filter(x => x.id !== item.id));
       setHistory(h => [...h, { role: 'assistant', content: result.message }]);
-    } catch (error) { setHistory(h => [...h, { role: 'assistant', content: `Não foi possível concluir a alteração: ${error.message}` }]); }
+      if (['create_product', 'update_product', 'delete_product', 'duplicate_product'].includes(item.operation)) onProductsChanged();
+      if (result.deletedConversation) onConversationDeleted(result.message);
+    } catch (error) { setHistory(h => [...h, { role: 'assistant', content: `Não foi possível concluir a operação: ${error.message}` }]); }
+    finally { setProcessingConfirmationId(null); }
   };
   const cancel = async item => {
+    if (processingConfirmationId) return;
+    setProcessingConfirmationId(item.id);
     try {
       const result = await api(`/api/ai/cancel/${item.id}`, { method: 'POST', body: JSON.stringify({ conversationId: item.conversationId || conversationId }) });
       setConfirmations(c => c.filter(x => x.id !== item.id));
       setHistory(h => [...h, { role: 'assistant', content: result.message }]);
     } catch (error) { setHistory(h => [...h, { role: 'assistant', content: `Não foi possível cancelar a operação: ${error.message}` }]); }
+    finally { setProcessingConfirmationId(null); }
   };
   const previewChanges = item => {
-    if (item.operation === 'delete_product') return <div className="change-preview"><div><span>Produto</span><small>Ativo</small><strong>{item.target.name} será removido</strong></div></div>;
+    if (['delete_product', 'delete_conversation', 'clear_conversation_history'].includes(item.operation)) {
+      return <div className="change-preview"><div><span>{item.operation === 'delete_product' ? 'Produto' : 'Histórico'}</span><small>Esta ação exige confirmação</small><strong>{item.target.name} será excluído</strong></div></div>;
+    }
+    if (item.operation === 'duplicate_product') {
+      return <div className="change-preview"><div><span>Produto original</span><small>Custos e ingredientes serão copiados</small><strong>{item.target.name}</strong></div></div>;
+    }
     const changes = item.changes || {};
     const current = item.target || {};
     const rows = [];
@@ -646,9 +664,11 @@ function AIChat({ conversationId, onConversationCreated, onConversationDeleted }
     if (changes.manual_price !== undefined) rows.push(['Preço de venda', item.operation === 'create_product' ? 'Calculado automaticamente' : money(current.salePrice ?? current.manual_price), Number(changes.manual_price) ? money(changes.manual_price) : 'Calculado automaticamente']);
     if (changes.category !== undefined) rows.push(['Categoria', current.category || 'Sem categoria', changes.category || 'Sem categoria']);
     if (changes.description !== undefined) rows.push(['Descrição', current.description || 'Sem descrição', changes.description || 'Removida']);
-    if (changes.costs?.length) {
+    if (changes.costs !== undefined) {
       const costsTotal = changes.costs.reduce((sum, cost) => sum + Number(cost.value || 0) * Number(cost.quantity || 1), 0);
-      rows.push(['Custos', '—', `${changes.costs.length} ${changes.costs.length === 1 ? 'item' : 'itens'} · ${money(costsTotal)}`]);
+      rows.push(['Custos', 'Composição atual', changes.costs.length
+        ? `${changes.costs.length} ${changes.costs.length === 1 ? 'item' : 'itens'} · ${money(costsTotal)}`
+        : 'Todos os custos serão removidos']);
     }
     return rows.length
       ? <div className="change-preview">{rows.map(([label, before, after]) => <div key={label}><span>{label}</span><small>{before}</small><strong>{after}</strong></div>)}</div>
@@ -675,7 +695,11 @@ function AIChat({ conversationId, onConversationCreated, onConversationDeleted }
       {history.map((row, i) => <div key={row.id || i} className={`message ${row.role}`}><div className="message-avatar" aria-label={row.role === 'assistant' ? 'Luxus' : 'Você'} title={row.role === 'assistant' ? 'Luxus' : 'Você'}>{row.role === 'assistant' ? <Sparkles size={15} /> : 'V'}</div><div className="message-content"><span className="message-author">{row.role === 'assistant' ? 'Luxus' : 'Você'}</span><div className="message-bubble">{row.role === 'assistant' ? <MarkdownMessage content={row.content} /> : row.input_type === 'audio' ? <AudioTranscript row={row} /> : row.content}</div></div></div>)}
       {audioTranscribing && <div className="audio-processing" role="status"><LoaderCircle size={16} className="audio-spinner" />Luxus está transcrevendo seu áudio…</div>}
       {loading && <div className="message assistant" aria-live="polite"><div className="message-avatar" aria-label="Luxus"><Sparkles size={15} /></div><div className="message-content"><span className="message-author">Luxus está analisando</span><div className="message-bubble typing"><i /><i /><i /></div></div></div>}
-      {confirmations.map(item => <div className="confirmation-card" key={item.id}><div className="confirmation-icon">{item.operation === 'delete_product' ? <Trash2 size={18} /> : <Pencil size={18} />}</div><div className="confirmation-info"><small>{item.title}</small><strong>{item.target.name}</strong><div className="confirmation-preview">{previewChanges(item)}</div></div><div className="confirmation-actions"><button className="danger" onClick={() => cancel(item)}><XCircle size={16} />Cancelar</button><button className="primary" onClick={() => confirm(item)}><Check size={16} />Confirmar</button></div></div>)}
+      {confirmations.map(item => {
+        const destructive = ['delete_product', 'delete_conversation', 'clear_conversation_history'].includes(item.operation);
+        const processing = processingConfirmationId === item.id;
+        return <div className="confirmation-card" key={item.id}><div className="confirmation-icon">{destructive ? <Trash2 size={18} /> : item.operation === 'create_product' ? <Package size={18} /> : <Pencil size={18} />}</div><div className="confirmation-info"><small>{item.title}</small><strong>{item.target.name}</strong><div className="confirmation-preview">{previewChanges(item)}</div></div><div className="confirmation-actions"><button className="danger" disabled={Boolean(processingConfirmationId)} onClick={() => cancel(item)}><XCircle size={16} />Cancelar</button><button className="primary" disabled={Boolean(processingConfirmationId)} onClick={() => confirm(item)}>{processing ? <LoaderCircle size={16} className="audio-spinner" /> : <Check size={16} />}{processing ? 'Executando…' : 'Confirmar'}</button></div></div>;
+      })}
     </div>
     <form className={`chat-input ${recording || recordedAudio ? 'audio-mode' : ''}`} onSubmit={send}>
       {audioError && <p className="audio-error" role="alert">{audioError}</p>}
@@ -1109,6 +1133,8 @@ function App() {
   const [currentUser, setCurrentUser] = useState(null);
   const [page, setPage] = useState(routeFromLocation);
   const [chatConversationId, setChatConversationId] = useState(conversationFromLocation);
+  const [aiNotice, setAiNotice] = useState('');
+  const clearAiNotice = useCallback(() => setAiNotice(''), []);
   const [authAttempt, setAuthAttempt] = useState(0);
   const [authError, setAuthError] = useState('');
   const [logoutError, setLogoutError] = useState('');
@@ -1190,7 +1216,7 @@ function App() {
     {page === 'dashboard' && <Dashboard setPage={navigate} setProductModal={v => { setEditingProduct(null); setProductModal(v); }} />}
     {page === 'products' && <Products refreshKey={productsVersion} isAdmin={Boolean(currentUser?.is_admin)} onProductsChanged={() => setProductsVersion(value => value + 1)} setProductModal={setProductModal} setEditingProduct={setEditingProduct} setDetailProduct={setDetailProduct} />}
     {page === 'reports' && <Reports />}
-    {page === 'ai' && <AIChat conversationId={chatConversationId} onConversationCreated={id => navigate('ai', id)} onConversationDeleted={() => navigate('ai')} />}
+    {page === 'ai' && <AIChat conversationId={chatConversationId} onConversationCreated={id => navigate('ai', id)} onConversationDeleted={message => { if (message) setAiNotice(message); navigate('ai'); }} onProductsChanged={() => setProductsVersion(value => value + 1)} initialNotice={aiNotice} onNoticeDisplayed={clearAiNotice} />}
     {page === 'history' && <HistoryPage onOpenConversation={id => navigate('ai', id)} onNewConversation={() => navigate('ai')} />}
     {page === 'ai-monitoring' && (currentUser?.is_admin ? <AIMonitoringPage /> : <NotFound onHome={() => navigate('dashboard')} />)}
     {page === 'settings' && <SettingsPage />}

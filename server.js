@@ -936,26 +936,87 @@ app.get('/api/activity', authRequired, async (req, res) => {
 });
 
 const aiTools = [
-  { type: 'function', function: { name: 'list_products', description: 'Lista os produtos cadastrados.', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'list_products', description: 'Lista produtos reais. Use sort_by=margin e sort_direction=asc para os de menor margem, ou desc para maior margem. Também ordena por lucro, custo e preço e filtra abaixo da margem desejada.', parameters: { type: 'object', properties: { sort_by: { type: 'string', enum: ['profit', 'margin', 'cost', 'price'] }, sort_direction: { type: 'string', enum: ['asc', 'desc'] }, below_desired_margin_only: { type: 'boolean' } }, additionalProperties: false } } },
   { type: 'function', function: { name: 'get_product_details', description: 'Obtém detalhes financeiros de um produto.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' } } } } },
   { type: 'function', function: { name: 'calculate_profit', description: 'Calcula lucro para uma quantidade.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' }, quantity: { type: 'number' } } } } },
   { type: 'function', function: { name: 'compare_products', description: 'Compara os produtos por custo e margem.', parameters: { type: 'object', properties: { product_ids: { type: 'array', items: { type: 'integer' } } } } } },
   { type: 'function', function: { name: 'get_dashboard_data', description: 'Obtém indicadores do painel.', parameters: { type: 'object', properties: {} } } },
-  { type: 'function', function: { name: 'update_product', description: 'Prepara a alteração de um produto identificado por product_id ou nome. Só executa após confirmação explícita na interface.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' }, changes: { type: 'object' } } } } },
+  { type: 'function', function: { name: 'update_product', description: 'Prepara a edição de um produto identificado por product_id ou nome. Em changes, use manual_price para o preço de venda e costs para substituir a composição de custos/ingredientes. Só executa após confirmação explícita na interface.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' }, changes: { type: 'object', properties: { name: { type: 'string' }, description: { type: 'string' }, category: { type: 'string' }, quantity: { type: 'number' }, manual_price: { type: 'number' }, desired_margin: { type: 'number' }, costs: { type: 'array', items: { type: 'object', required: ['name', 'value'], properties: { name: { type: 'string' }, category: { type: 'string' }, value: { type: 'number' }, quantity: { type: 'number' }, unit: { type: 'string' } }, additionalProperties: false } } } } } } } },
   { type: 'function', function: { name: 'delete_product', description: 'Prepara a exclusão de um produto identificado por product_id ou nome. Só executa após confirmação explícita na interface.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' } } } } },
-  { type: 'function', function: { name: 'create_product', description: 'Cria um produto, exigindo confirmação.', parameters: { type: 'object', required: ['name'], properties: { name: { type: 'string' }, description: { type: 'string' }, quantity: { type: 'number' }, desired_margin: { type: 'number' }, manual_price: { type: 'number' }, costs: { type: 'array' }, category: { type: 'string' }, unit: { type: 'string' } } } } }
+  {
+    type: 'function',
+    function: {
+      name: 'duplicate_product',
+      description: 'Prepara uma cópia integral de um produto existente, incluindo custos e ingredientes. Exige confirmação na interface.',
+      parameters: {
+        type: 'object',
+        properties: { product_id: { type: 'integer' }, name: { type: 'string' } },
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'create_product',
+      description: 'Prepara o cadastro de um produto. Use name para o nome, unit_cost para o custo unitário simples OU costs para uma composição detalhada, e manual_price para o preço de venda informado pelo usuário. Se faltar nome, custo ou preço de venda, pergunte antes de preparar a confirmação. Nunca invente estes valores. O backend só salva depois do botão Confirmar.',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          description: { type: 'string' },
+          quantity: { type: 'number' },
+          desired_margin: { type: 'number' },
+          manual_price: { type: 'number', description: 'Preço de venda por unidade em reais, informado pelo usuário.' },
+          unit_cost: { type: 'number', description: 'Custo de produção por unidade, em reais.' },
+          costs: {
+            type: 'array',
+            description: 'Composição detalhada dos custos de produção do lote; cada subtotal é value vezes quantity.',
+            items: {
+              type: 'object',
+              required: ['name', 'value'],
+              properties: {
+                name: { type: 'string' },
+                category: { type: 'string' },
+                value: { type: 'number' },
+                quantity: { type: 'number' },
+                unit: { type: 'string' }
+              },
+              additionalProperties: false
+            }
+          },
+          category: { type: 'string' },
+          unit: { type: 'string' }
+        },
+        additionalProperties: false
+      }
+    }
+  },
+  { type: 'function', function: { name: 'list_costs', description: 'Consulta custos e ingredientes efetivamente cadastrados, de todos os produtos ou de um produto específico.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' } }, additionalProperties: false } } },
+  { type: 'function', function: { name: 'list_underperforming_products', description: 'Lista produtos cuja margem real está abaixo da margem desejada.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
+  { type: 'function', function: { name: 'get_business_report', description: 'Gera um resumo financeiro com totais, margens, lucros e indicadores calculados a partir dos produtos reais.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
+  { type: 'function', function: { name: 'list_conversations', description: 'Lista conversas pertencentes ao usuário atual para identificar qual ele quer excluir.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
+  { type: 'function', function: { name: 'delete_conversation', description: 'Prepara a exclusão de uma conversa específica pertencente ao usuário atual. Use o identificador retornado por list_conversations. Exige confirmação na interface.', parameters: { type: 'object', required: ['conversation_id'], properties: { conversation_id: { type: 'string' } }, additionalProperties: false } } },
+  { type: 'function', function: { name: 'clear_conversation_history', description: 'Prepara a exclusão de todo o histórico de conversas do usuário atual. Use apenas quando solicitado explicitamente. Exige confirmação na interface.', parameters: { type: 'object', properties: {}, additionalProperties: false } } }
 ];
 
 function validateToolArguments(name, args) {
   const allowed = {
-    list_products: [],
+    list_products: ['sort_by', 'sort_direction', 'below_desired_margin_only'],
     get_product_details: ['product_id', 'name'],
     calculate_profit: ['product_id', 'name', 'quantity'],
     compare_products: ['product_ids'],
     get_dashboard_data: [],
+    list_costs: ['product_id', 'name'],
+    list_underperforming_products: [],
+    get_business_report: [],
+    list_conversations: [],
     update_product: ['product_id', 'name', 'changes'],
     delete_product: ['product_id', 'name'],
-    create_product: ['name', 'description', 'quantity', 'desired_margin', 'manual_price', 'costs', 'category', 'unit']
+    duplicate_product: ['product_id', 'name'],
+    create_product: ['name', 'description', 'quantity', 'desired_margin', 'manual_price', 'unit_cost', 'costs', 'category', 'unit'],
+    delete_conversation: ['conversation_id'],
+    clear_conversation_history: []
   }[name];
   if (!allowed || Object.keys(args).some(key => !allowed.includes(key))) {
     throw new AiResponseError('tool_interpretation', 'A resposta da IA contém argumentos incompatíveis com a ferramenta.', 200);
@@ -968,11 +1029,24 @@ function validateToolArguments(name, args) {
   }
   const hasProductReference = (Number.isInteger(args.product_id) && args.product_id > 0)
     || (typeof args.name === 'string' && Boolean(args.name.trim()));
-  if (['get_product_details', 'calculate_profit', 'update_product', 'delete_product'].includes(name) && !hasProductReference) {
+  if (['get_product_details', 'calculate_profit', 'update_product', 'delete_product', 'duplicate_product'].includes(name) && !hasProductReference) {
     throw new AiResponseError('tool_interpretation', 'A ferramenta exige um identificador ou nome de produto válido.', 200);
+  }
+  if (['list_costs', 'get_product_details', 'calculate_profit', 'update_product', 'delete_product', 'duplicate_product'].includes(name)
+    && args.product_id !== undefined && (!Number.isInteger(args.product_id) || args.product_id <= 0)) {
+    throw new AiResponseError('tool_interpretation', 'O identificador do produto é inválido.', 200);
   }
   if (name === 'calculate_profit' && args.quantity !== undefined && (!Number.isFinite(args.quantity) || args.quantity <= 0)) {
     throw new AiResponseError('tool_interpretation', 'A quantidade para cálculo deve ser maior que zero.', 200);
+  }
+  if (name === 'list_products' && args.sort_by !== undefined && !['profit', 'margin', 'cost', 'price'].includes(args.sort_by)) {
+    throw new AiResponseError('tool_interpretation', 'A ordenação de produtos solicitada é inválida.', 200);
+  }
+  if (name === 'list_products' && args.sort_direction !== undefined && !['asc', 'desc'].includes(args.sort_direction)) {
+    throw new AiResponseError('tool_interpretation', 'A direção de ordenação de produtos é inválida.', 200);
+  }
+  if (name === 'list_products' && args.below_desired_margin_only !== undefined && typeof args.below_desired_margin_only !== 'boolean') {
+    throw new AiResponseError('tool_interpretation', 'O filtro de margem de produtos é inválido.', 200);
   }
   if (name === 'compare_products' && args.product_ids !== undefined
     && (!Array.isArray(args.product_ids) || args.product_ids.some(id => !Number.isInteger(id) || id <= 0))) {
@@ -980,7 +1054,7 @@ function validateToolArguments(name, args) {
   }
   if (name === 'update_product') {
     const changes = args.changes;
-    const validKeys = new Set(['name', 'description', 'category', 'quantity', 'manual_price', 'desired_margin']);
+    const validKeys = new Set(['name', 'description', 'category', 'quantity', 'manual_price', 'desired_margin', 'costs']);
     if (!changes || typeof changes !== 'object' || Array.isArray(changes)
       || !Object.keys(changes).length || Object.keys(changes).some(key => !validKeys.has(key))) {
       throw new AiResponseError('tool_interpretation', 'As alterações solicitadas não são válidas.', 200);
@@ -989,8 +1063,11 @@ function validateToolArguments(name, args) {
       throw new AiResponseError('tool_interpretation', 'A descrição ou categoria informada é inválida.', 200);
     }
   }
-  if (name === 'create_product' && (typeof args.name !== 'string' || !args.name.trim())) {
-    throw new AiResponseError('tool_interpretation', 'O nome do novo produto é obrigatório.', 200);
+  if (name === 'create_product' && args.name !== undefined && typeof args.name !== 'string') {
+    throw new AiResponseError('tool_interpretation', 'O nome do novo produto é inválido.', 200);
+  }
+  if (name === 'delete_conversation' && (typeof args.conversation_id !== 'string' || !args.conversation_id.trim())) {
+    throw new AiResponseError('tool_interpretation', 'O identificador da conversa é obrigatório.', 200);
   }
   if (name === 'create_product'
     && ['description', 'category', 'unit'].some(key => args[key] !== undefined && args[key] !== null && typeof args[key] !== 'string')) {
@@ -1011,14 +1088,52 @@ function validateToolArguments(name, args) {
     if (values.name !== undefined && (typeof values.name !== 'string' || !values.name.trim())) {
       throw new AiResponseError('tool_interpretation', 'O nome do produto não pode ficar vazio.', 200);
     }
-    if (values.costs !== undefined && (name !== 'create_product' || !Array.isArray(values.costs)
-      || values.costs.some(cost => !cost || typeof cost !== 'object'
-        || !Number.isFinite(Number(cost.value ?? 0)) || Number(cost.value ?? 0) < 0
-        || !Number.isFinite(Number(cost.quantity ?? 1)) || Number(cost.quantity ?? 1) <= 0
-        || ['name', 'category', 'unit'].some(key => cost[key] !== undefined && typeof cost[key] !== 'string')))) {
+    if (values.costs !== undefined && (!Array.isArray(values.costs)
+      || values.costs.some(cost => !cost || typeof cost !== 'object' || Array.isArray(cost)
+        || Object.keys(cost).some(key => !['name', 'category', 'value', 'quantity', 'unit'].includes(key))
+        || typeof cost.name !== 'string' || !cost.name.trim()
+        || !Number.isFinite(cost.value) || cost.value < 0
+        || (cost.quantity !== undefined && (!Number.isFinite(cost.quantity) || cost.quantity <= 0))
+        || ['category', 'unit'].some(key => cost[key] !== undefined && typeof cost[key] !== 'string')))) {
       throw new AiResponseError('tool_interpretation', 'Os custos informados não são válidos.', 200);
     }
   }
+  if (name === 'create_product' && args.unit_cost !== undefined
+    && (!Number.isFinite(args.unit_cost) || args.unit_cost < 0 || args.costs !== undefined)) {
+    throw new AiResponseError('tool_interpretation', 'Informe o custo unitário simples ou a composição detalhada, não ambos.', 200);
+  }
+}
+
+function missingProductCreationFields(args) {
+  const missing = [];
+  const name = String(args.name || '').trim();
+  if (!name || /^(?:produto|produto novo|novo produto|item|novo item|a definir)$/i.test(name)) {
+    missing.push('o nome do produto');
+  }
+  if (args.unit_cost === undefined && (!Array.isArray(args.costs) || args.costs.length === 0)) {
+    missing.push('o custo de produção');
+  }
+  if (args.manual_price === undefined || Number(args.manual_price) <= 0) missing.push('o preço de venda');
+  return missing;
+}
+
+function isProductCreationIntent(message) {
+  const text = String(message || '').trim();
+  if (!text || /\b(?:não quero|nao quero|não crie|nao crie|cancela|deixa pra lá|esquece)\b/i.test(text)) return false;
+  const createAction = /\b(?:crie|criar|cadastre|cadastrar|adicione|adicionar|coloque|registre|registrar)\b/i;
+  if (!createAction.test(text)) return false;
+  if (/\b(?:produto|item|catálogo|catalogo|lista de produtos)\b/i.test(text)) return true;
+  const objectMention = text.match(/\b(?:crie|criar|cadastre|cadastrar|adicione|adicionar|coloque|registre|registrar)\s+(?:um|uma|o|a)?\s*([\p{L}][\p{L}\d-]*)/iu)?.[1];
+  return Boolean(objectMention && !/^(?:relatório|relatorio|análise|analise|resumo|conversa|lembrete|documento|tabela|gráfico|grafico|planilha|texto|imagem|categoria|custo|despesa)$/i.test(objectMention));
+}
+
+function isExplicitConversationDeletionRequest(message, clearAll) {
+  const text = String(message || '');
+  const deleteVerb = /\b(?:apague|apagar|exclua|excluir|delete|deletar|remova|remover|limpe|limpar)\b/i.test(text);
+  if (!deleteVerb) return false;
+  return clearAll
+    ? /\b(?:todo|toda|todos|todas|histórico|historico|conversas)\b/i.test(text)
+    : /\bconversa\b/i.test(text);
 }
 
 async function findProductMatches(args) {
@@ -1048,8 +1163,22 @@ async function resolveProductForTool(args) {
   return { error: 'product_not_found' };
 }
 
-async function executeReadonlyTool(name, args) {
-  if (name === 'list_products') return getProducts();
+async function executeReadonlyTool(name, args, userId) {
+  if (name === 'list_products') {
+    let products = await getProducts();
+    if (args.below_desired_margin_only) products = products.filter(product => product.realMargin < product.desired_margin);
+    const sorters = {
+      profit: (left, right) => right.totalProfit - left.totalProfit,
+      margin: (left, right) => right.realMargin - left.realMargin,
+      cost: (left, right) => right.unitCost - left.unitCost,
+      price: (left, right) => right.salePrice - left.salePrice
+    };
+    if (args.sort_by) {
+      products.sort(sorters[args.sort_by]);
+      if (args.sort_direction === 'asc') products.reverse();
+    }
+    return products;
+  }
   if (name === 'get_product_details') {
     const resolved = await resolveProductForTool(args);
     return resolved.product ? productFinancial(resolved.product) : resolved;
@@ -1075,6 +1204,60 @@ async function executeReadonlyTool(name, args) {
       potentialProfit: round(products.reduce((sum, p) => sum + p.totalProfit, 0)),
       avgMargin: round(products.length ? products.reduce((sum, p) => sum + p.realMargin, 0) / products.length : 0)
     };
+  }
+  if (name === 'list_costs') {
+    let productId = args.product_id;
+    if (args.name) {
+      const resolved = await resolveProductForTool(args);
+      if (!resolved.product) return resolved;
+      productId = resolved.product.id;
+    }
+    const query = `SELECT c.id, c.product_id, p.name AS product_name, c.name, c.category, c.value,
+      c.quantity, c.unit, c.subtotal
+      FROM costs c JOIN products p ON p.id=c.product_id WHERE p.deleted=0${productId ? ' AND p.id=?' : ''}
+      ORDER BY p.name, c.id`;
+    return productId
+      ? db.prepare(query).all(productId)
+      : db.prepare(query).all();
+  }
+  if (name === 'list_underperforming_products') {
+    const products = await getProducts();
+    return products.filter(product => product.realMargin < product.desired_margin).map(product => ({
+      id: product.id,
+      name: product.name,
+      desiredMargin: product.desired_margin,
+      realMargin: product.realMargin,
+      unitCost: product.unitCost,
+      salePrice: product.salePrice,
+      unitProfit: product.unitProfit
+    }));
+  }
+  if (name === 'get_business_report') {
+    const products = await getProducts();
+    const underperforming = products.filter(product => product.realMargin < product.desired_margin);
+    return {
+      summary: {
+        productCount: products.filter(product => !product.archived).length,
+        totalCost: round(products.reduce((sum, product) => sum + product.totalCost, 0)),
+        totalProfit: round(products.reduce((sum, product) => sum + product.totalProfit, 0)),
+        averageMargin: round(products.length ? products.reduce((sum, product) => sum + product.realMargin, 0) / products.length : 0),
+        productsBelowDesiredMargin: underperforming.length
+      },
+      products: products.map(product => ({
+        id: product.id,
+        name: product.name,
+        unitCost: product.unitCost,
+        salePrice: product.salePrice,
+        unitProfit: product.unitProfit,
+        totalProfit: product.totalProfit,
+        realMargin: product.realMargin,
+        desiredMargin: product.desired_margin
+      }))
+    };
+  }
+  if (name === 'list_conversations') {
+    return db.prepare(`SELECT id, title, created_at, updated_at FROM ai_threads
+      WHERE user_id=? ORDER BY updated_at DESC LIMIT 100`).all(userId);
   }
   return { error: 'Ferramenta desconhecida.' };
 }
@@ -1311,13 +1494,25 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
   await d1.batch(userMessageStatements);
   const history = (await db.prepare('SELECT role, content FROM conversations WHERE thread_id=? AND user_id=? ORDER BY id DESC LIMIT 20')
     .all(threadId, req.user.id)).reverse();
+  const systemPrompt = `Você é Luxus, assistente pessoal de gestão do proprietário desta plataforma. Converse exclusivamente em português do Brasil, com linguagem natural, profissional e acolhedora.
+Use as ferramentas sempre que precisar consultar ou alterar dados reais; jamais invente dados, resultados ou sucesso. A ferramenta create_product deve ser usada para qualquer pedido claro de cadastrar/adicionar/criar produto. Para criar, são necessários nome, custo de produção unitário e preço de venda; se faltar algum, pergunte somente os dados ausentes e interprete a resposta seguinte no contexto desta conversa. Para custo simples use unit_cost; para ingredientes detalhados use costs; para preço de venda use manual_price. Não atribua valores que o usuário não informou. O servidor só prepara a confirmação quando nome, custo e preço estiverem disponíveis.
+Alterações de produtos e exclusões de produtos/conversas devem ser preparadas com a ferramenta correspondente e só serão executadas depois do botão Confirmar. Nunca trate uma mensagem de chat como confirmação. Não repita uma operação enquanto aguarda confirmação. As consultas não precisam de confirmação.
+Se precisar identificar um produto antes de alterá-lo, consulte o catálogo primeiro; se houver mais de um compatível, pergunte qual. Para informações atuais, use os dados retornados pelas ferramentas. Se uma ferramenta indicar dados faltantes, erro ou ambiguidade, explique ou pergunte em linguagem natural e não afirme que a operação foi concluída.
+Preserve o contexto dos turnos anteriores, especialmente quando o usuário responder a uma pergunta sobre nome, custo ou preço de um produto. Nunca mostre JSON, nomes de ferramentas, argumentos, IDs técnicos, chamadas internas ou mensagens de depuração.
+Comece respostas com uma conclusão curta; em análises financeiras, mostre produto, custo unitário, preço atual, lucro por unidade e margem; em comparações, use uma tabela enxuta.`;
   const messages = [
-    {
-      role: 'system',
-      content: 'Você é Luxus, assistente pessoal de gestão do proprietário desta plataforma. Converse exclusivamente em português do Brasil, com linguagem natural, profissional e acolhedora. Consulte ferramentas para informações atuais e use os resultados reais; nunca invente dados ou sucesso. Nunca mostre JSON, nomes de ferramentas, argumentos, chamadas internas, IDs técnicos ou mensagens técnicas. Se uma ferramenta falhar, explique em linguagem natural que não foi possível concluir e não afirme sucesso. Se precisar identificar um produto antes de alterá-lo, use primeiro as ferramentas de consulta e depois solicite a alteração usando o produto identificado. Se houver mais de um produto compatível, pergunte qual deles. Para criar, editar ou excluir, prepare uma prévia usando a ferramenta de alteração; a alteração só será executada pelo botão Confirmar da interface. Nunca considere uma mensagem de chat como confirmação. Após a confirmação, a interface comunica somente uma operação concluída com sucesso real. Não repita uma alteração enquanto aguarda confirmação. Comece as respostas com uma conclusão curta; em análises financeiras, mostre produto, custo unitário, preço atual, lucro por unidade e margem; para comparações, use uma tabela enxuta.'
-    },
+    { role: 'system', content: systemPrompt },
     ...history.map(row => ({ role: row.role === 'assistant' ? 'assistant' : 'user', content: row.content }))
   ];
+  const lastAssistantMessage = [...history].reverse().find(row => row.role === 'assistant')?.content || '';
+  const isProductCreationFollowUp = /^Para cadastrar .+ preciso de /i.test(lastAssistantMessage)
+    && !/\b(?:cancela|cancelar|deixa pra lá|esquece|desisti)\b/i.test(message);
+  const forceCreateProductTool = isProductCreationIntent(message) || isProductCreationFollowUp;
+  const previousUserMessage = history.slice(0, -1).reverse().find(row => row.role === 'user')?.content || '';
+  const explicitConversationDeletion = isExplicitConversationDeletionRequest(message, false)
+    || isExplicitConversationDeletionRequest(previousUserMessage, false);
+  const explicitHistoryClear = isExplicitConversationDeletionRequest(message, true)
+    || isExplicitConversationDeletionRequest(previousUserMessage, true);
 
   let lastModel = primaryModel;
   try {
@@ -1331,12 +1526,21 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
       buildRequest: model => ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, messages, tools: aiTools, tool_choice: 'auto', temperature: 0.2 })
+        body: JSON.stringify({
+          model,
+          messages,
+          tools: aiTools,
+          tool_choice: forceCreateProductTool
+            ? { type: 'function', function: { name: 'create_product' } }
+            : 'auto',
+          temperature: 0.2
+        })
       }),
       validateResponse: validateChatCompletion
     });
     const confirmations = [];
     let assistantContent = '';
+    let missingProductInformation = null;
     const maximumToolRounds = 3;
     for (let round = 0; round < maximumToolRounds; round += 1) {
       const request = await requestChat();
@@ -1344,7 +1548,9 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
       const choice = request.data.choices[0];
       const toolCalls = choice.message.tool_calls || [];
       if (!toolCalls.length) {
-        assistantContent = naturalResponse(choice.message.content);
+        assistantContent = forceCreateProductTool
+          ? 'Não consegui preparar o cadastro com segurança. O produto ainda não foi salvo; envie o nome, o custo unitário e o preço de venda para tentar novamente.'
+          : naturalResponse(choice.message.content);
         break;
       }
 
@@ -1357,20 +1563,77 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
       for (const call of toolCalls) {
         const name = call.function.name;
         const args = JSON.parse(call.function.arguments || '{}');
-        if (['create_product', 'update_product', 'delete_product'].includes(name)) {
-          const resolved = name === 'create_product' ? { product: null } : await resolveProductForTool(args);
-          const target = resolved.product;
-          if (name !== 'create_product' && !target) {
+        if (name === 'delete_conversation' && !explicitConversationDeletion) {
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: JSON.stringify({ error: 'explicit_user_request_required' })
+          });
+          continue;
+        }
+        if (name === 'clear_conversation_history' && !explicitHistoryClear) {
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: JSON.stringify({ error: 'explicit_user_request_required' })
+          });
+          continue;
+        }
+        if (name === 'create_product') {
+          const missing = missingProductCreationFields(args);
+          if (missing.length) {
+            missingProductInformation = { name: args.name, missing };
             messages.push({
               role: 'tool',
               tool_call_id: call.id,
-              content: JSON.stringify(resolved)
+              content: JSON.stringify({ status: 'missing_information', fields: missing })
             });
             continue;
           }
-          const pendingArgs = name === 'create_product'
-            ? structuredClone(args)
-            : { product_id: target.id, ...(name === 'update_product' ? { changes: structuredClone(args.changes) } : {}) };
+        }
+        if (['create_product', 'update_product', 'delete_product', 'duplicate_product', 'delete_conversation', 'clear_conversation_history'].includes(name)) {
+          const productMutation = ['create_product', 'update_product', 'delete_product', 'duplicate_product'].includes(name);
+          const resolved = name === 'create_product' || name === 'clear_conversation_history'
+            ? { product: null }
+            : productMutation
+              ? await resolveProductForTool(args)
+              : { product: null };
+          const target = resolved.product;
+          let conversationTarget = null;
+          if (name === 'delete_conversation') {
+            conversationTarget = await db.prepare('SELECT id, title FROM ai_threads WHERE id=? AND user_id=?')
+              .get(args.conversation_id, req.user.id);
+          }
+          if ((productMutation && name !== 'create_product' && !target)
+            || (name === 'delete_conversation' && !conversationTarget)) {
+            messages.push({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: JSON.stringify(name === 'delete_conversation' ? { error: 'conversation_not_found' } : resolved)
+            });
+            continue;
+          }
+          let pendingArgs;
+          if (name === 'create_product') {
+            const creationCosts = args.costs || [{
+              name: 'Custo de produção',
+              category: 'Outros',
+              value: args.unit_cost * Number(args.quantity || 1),
+              quantity: 1,
+              unit: args.unit || 'un'
+            }];
+            pendingArgs = { ...structuredClone(args), costs: structuredClone(creationCosts) };
+            delete pendingArgs.unit_cost;
+          } else if (productMutation) {
+            pendingArgs = {
+              product_id: target.id,
+              ...(name === 'update_product' ? { changes: structuredClone(args.changes) } : {})
+            };
+          } else if (name === 'delete_conversation') {
+            pendingArgs = { conversation_id: conversationTarget.id };
+          } else {
+            pendingArgs = {};
+          }
           const id = crypto.randomUUID();
           await pendingState.save(mutationStateKey(id), {
             userId: req.user.id,
@@ -1388,14 +1651,28 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
             salePrice: (await productFinancial(target)).salePrice,
             category: target.category,
             description: target.description
-          } : { name: args.name || 'Novo produto' };
+          } : name === 'delete_conversation'
+            ? { name: conversationTarget.title || 'Conversa selecionada' }
+            : name === 'clear_conversation_history'
+              ? { name: 'Todo o histórico de conversas' }
+              : { name: args.name || 'Novo produto' };
+          const operationTitle = {
+            create_product: 'Confirmar criação',
+            update_product: 'Confirmar alteração',
+            delete_product: 'Confirmar exclusão',
+            duplicate_product: 'Confirmar duplicação',
+            delete_conversation: 'Confirmar exclusão de conversa',
+            clear_conversation_history: 'Confirmar limpeza do histórico'
+          }[name];
           confirmations.push({
             id,
             conversationId: threadId,
             operation: name,
-            title: name === 'delete_product' ? 'Confirmar exclusão' : name === 'create_product' ? 'Confirmar criação' : 'Confirmar alteração',
+            title: operationTitle,
             target: targetData,
-            changes: name === 'delete_product' ? { exclusaoLogica: true } : (name === 'update_product' ? args.changes : args),
+            changes: name === 'delete_product' || name === 'delete_conversation' || name === 'clear_conversation_history'
+              ? { exclusao: true }
+              : name === 'update_product' ? args.changes : pendingArgs,
             expiresAt: Date.now() + 10 * 60 * 1000
           });
           messages.push({
@@ -1404,7 +1681,7 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
             content: JSON.stringify({ status: 'awaiting_confirmation', operation: name })
           });
         } else {
-          const result = await executeReadonlyTool(name, args);
+          const result = await executeReadonlyTool(name, args, req.user.id);
           messages.push({
             role: 'tool',
             tool_call_id: call.id,
@@ -1413,12 +1690,29 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
         }
       }
 
+      if (missingProductInformation) {
+        const fields = missingProductInformation.missing;
+        const productName = missingProductInformation.name;
+        const questions = [];
+        if (fields.includes('o nome do produto')) questions.push('Qual é o nome do produto?');
+        if (fields.includes('o custo de produção') && fields.includes('o preço de venda')) {
+          questions.push('Qual é o custo unitário e por quanto você vende?');
+        } else {
+          if (fields.includes('o custo de produção')) questions.push('Qual é o custo unitário?');
+          if (fields.includes('o preço de venda')) questions.push('Por quanto você vende?');
+        }
+        assistantContent = `Para cadastrar${productName ? ` ${productName}` : ' o produto'}, preciso de ${fields.join(' e ')}. ${questions.join(' ')}`;
+        break;
+      }
+
       if (confirmations.length) {
         assistantContent = confirmations.map(item =>
-          item.operation === 'delete_product'
-            ? `Preparei a exclusão de ${item.target.name}. Confira a prévia e confirme para concluir.`
+          item.operation === 'delete_product' || item.operation === 'delete_conversation' || item.operation === 'clear_conversation_history'
+            ? `Preparei ${item.operation === 'clear_conversation_history' ? 'a limpeza de' : 'a exclusão de'} ${item.target.name}. Confira e confirme para concluir.`
             : item.operation === 'create_product'
               ? `Preparei a criação de ${item.target.name}. Confira a prévia e confirme para concluir.`
+              : item.operation === 'duplicate_product'
+                ? `Preparei uma cópia de ${item.target.name}. Confira e confirme para concluir.`
               : `Preparei a atualização de ${item.target.name}. Confira a prévia e confirme para concluir.`
         ).join('\n');
         break;
@@ -1523,7 +1817,42 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
   }
   try {
     let result;
-    if (pending.name === 'delete_product') {
+    if (pending.name === 'delete_conversation') {
+      const target = await db.prepare('SELECT id, title FROM ai_threads WHERE id=? AND user_id=?')
+        .get(pending.args.conversation_id, req.user.id);
+      if (!target) throw new Error('A conversa escolhida não foi encontrada. Nenhuma exclusão foi feita.');
+      await d1.batch([
+        { sql: 'DELETE FROM conversations WHERE thread_id=? AND user_id=?', params: [target.id, req.user.id] },
+        { sql: 'DELETE FROM ai_threads WHERE id=? AND user_id=?', params: [target.id, req.user.id] }
+      ]);
+      const remaining = await db.prepare('SELECT id FROM ai_threads WHERE id=? AND user_id=?').get(target.id, req.user.id);
+      if (remaining) throw new Error('A exclusão da conversa não pôde ser verificada.');
+      const message = `A conversa ${target.title ? `“${target.title}”` : 'selecionada'} foi excluída com sucesso.`;
+      const deletedCurrentConversation = target.id === pending.conversationId;
+      const historySaved = deletedCurrentConversation || await persistAiMutationOutcome({
+        userId: req.user.id,
+        conversationId: pending.conversationId,
+        message,
+        activityStatements: []
+      });
+      result = {
+        ok: true,
+        message: historySaved ? message : `${message} Não foi possível salvar esta confirmação no histórico.`,
+        deletedConversation: deletedCurrentConversation
+      };
+    } else if (pending.name === 'clear_conversation_history') {
+      await d1.batch([
+        { sql: 'DELETE FROM conversations WHERE user_id=?', params: [req.user.id] },
+        { sql: 'DELETE FROM ai_threads WHERE user_id=?', params: [req.user.id] }
+      ]);
+      const remaining = await db.prepare('SELECT id FROM ai_threads WHERE user_id=? LIMIT 1').get(req.user.id);
+      if (remaining) throw new Error('A limpeza do histórico não pôde ser verificada.');
+      result = {
+        ok: true,
+        message: 'Todo o histórico de conversas foi excluído com sucesso.',
+        deletedConversation: true
+      };
+    } else if (pending.name === 'delete_product') {
       const product = await findProduct(pending.args);
       if (!product) {
         const existing = Number.isInteger(pending.args.product_id)
@@ -1569,11 +1898,56 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
         name: product.name,
         message: historySaved ? message : `${message} Não foi possível salvar esta confirmação no histórico.`
       };
+    } else if (pending.name === 'duplicate_product') {
+      const source = await findProduct(pending.args);
+      if (!source) throw new Error('O produto não foi encontrado. Nenhuma cópia foi criada.');
+      const sourceCosts = await db.prepare('SELECT * FROM costs WHERE product_id=? ORDER BY id').all(source.id);
+      const identifier = `PRD-${String(Date.now()).slice(-8)}-${crypto.randomBytes(3).toString('hex')}`;
+      const copiedName = `${source.name} (cópia)`;
+      const duplicateStatements = [
+        {
+          sql: `INSERT INTO products(identifier,name,description,category_id,image_url,unit,quantity,manual_price,desired_margin,observations)
+            SELECT ?, name || ' (cópia)', description, category_id, image_url, unit, quantity, manual_price, desired_margin, observations
+            FROM products WHERE id=? AND deleted=0`,
+          params: [identifier, source.id]
+        },
+        {
+          sql: `INSERT INTO costs(product_id,name,category,value,quantity,unit,subtotal)
+            SELECT (SELECT id FROM products WHERE identifier=?), name, category, value, quantity, unit, subtotal
+            FROM costs WHERE product_id=?`,
+          params: [identifier, source.id]
+        },
+        {
+          sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
+            SELECT id,'product_duplicated','ia',?,?, 'sucesso' FROM products WHERE identifier=?`,
+          params: [JSON.stringify(source), JSON.stringify({ source_id: source.id, costs: sourceCosts }), identifier]
+        }
+      ];
+      const duplicateResults = await d1.batch(duplicateStatements);
+      if (Number(duplicateResults[0]?.meta?.changes) !== 1) {
+        throw new Error('A cópia do produto não foi criada. Nenhum sucesso foi confirmado.');
+      }
+      const duplicate = await db.prepare('SELECT * FROM products WHERE identifier=? AND deleted=0').get(identifier);
+      const duplicateCosts = duplicate
+        ? await db.prepare('SELECT * FROM costs WHERE product_id=? ORDER BY id').all(duplicate.id)
+        : [];
+      if (!duplicate || duplicate.name !== copiedName || duplicateCosts.length !== sourceCosts.length
+        || duplicateCosts.some((cost, index) => Number(cost.subtotal) !== Number(sourceCosts[index].subtotal))) {
+        throw new Error('A cópia do produto não pôde ser verificada. Nenhum sucesso foi confirmado.');
+      }
+      const message = `O produto ${source.name} foi duplicado com sucesso como ${duplicate.name}.`;
+      const historySaved = await persistAiMutationOutcome({
+        userId: req.user.id,
+        conversationId: pending.conversationId,
+        message,
+        activityStatements: []
+      });
+      result = { ok: true, name: duplicate.name, message: historySaved ? message : `${message} Não foi possível salvar esta confirmação no histórico.` };
     } else if (pending.name === 'update_product') {
       const product = await findProduct(pending.args);
       if (!product) throw new Error('Produto não encontrado.');
       const changes = pending.args.changes || {};
-      const supportedChanges = new Set(['name', 'description', 'category', 'quantity', 'manual_price', 'desired_margin']);
+      const supportedChanges = new Set(['name', 'description', 'category', 'quantity', 'manual_price', 'desired_margin', 'costs']);
       if (Object.keys(changes).some(key => !supportedChanges.has(key))) throw new Error('Essa informação não pode ser alterada pelo assistente.');
       const margin = changes.desired_margin !== undefined ? Number(changes.desired_margin) : Number(product.desired_margin);
       const quantity = changes.quantity !== undefined ? Number(changes.quantity) : null;
@@ -1595,6 +1969,14 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
       const descriptionChanged = changes.description !== undefined;
       const description = changes.description == null ? null : String(changes.description);
       const costsSnapshot = await db.prepare('SELECT * FROM costs WHERE product_id=?').all(product.id);
+      const updatedCosts = changes.costs === undefined ? costsSnapshot : changes.costs.map(cost => ({
+        ...cost,
+        value: Number(cost.value),
+        quantity: Number(cost.quantity ?? 1),
+        unit: cost.unit || 'un',
+        category: cost.category || 'Outros',
+        subtotal: Number(cost.value) * Number(cost.quantity ?? 1)
+      }));
       const activityValues = {
         ...product,
         ...(name === null ? {} : { name }),
@@ -1603,15 +1985,25 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
         ...(quantity === null ? {} : { quantity }),
         ...(manualPrice === null ? {} : { manual_price: manualPrice }),
         desired_margin: margin,
-        costs: costsSnapshot,
-        totalCost: round(costsSnapshot.reduce((sum, cost) => sum + Number(cost.subtotal), 0))
+        costs: updatedCosts,
+        totalCost: round(updatedCosts.reduce((sum, cost) => sum + Number(cost.subtotal), 0))
       };
-      const mutationResults = await d1.batch([
+      const updateStatements = [
         { sql: `UPDATE products SET name=COALESCE(?, name), description=CASE WHEN ? THEN ? ELSE description END,
           category_id=CASE WHEN ? THEN ? ELSE category_id END, quantity=COALESCE(?, quantity),
           manual_price=COALESCE(?, manual_price), desired_margin=?, updated_at=datetime('now') WHERE id=? AND deleted=0`,
         params: [name, descriptionChanged ? 1 : 0, descriptionChanged ? description : null, categoryChanged ? 1 : 0, categoryId, quantity, manualPrice, margin, product.id] }
-      ]);
+      ];
+      if (changes.costs !== undefined) {
+        updateStatements.push({ sql: 'DELETE FROM costs WHERE product_id=?', params: [product.id] });
+        for (const cost of updatedCosts) {
+          updateStatements.push({
+            sql: `INSERT INTO costs(product_id,name,category,value,quantity,unit,subtotal) VALUES (?,?,?,?,?,?,?)`,
+            params: [product.id, cost.name, cost.category, cost.value, cost.quantity, cost.unit, cost.subtotal]
+          });
+        }
+      }
+      const mutationResults = await d1.batch(updateStatements);
       if (Number(mutationResults[0]?.meta?.changes) !== 1) {
         throw new Error('A alteração não foi aplicada. Nenhuma confirmação de sucesso foi enviada.');
       }
@@ -1624,6 +2016,17 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
         || (descriptionChanged && updatedProduct.description !== description)
         || (categoryChanged && Number(updatedProduct.category_id || 0) !== Number(categoryId || 0))) {
         throw new Error('A alteração não pôde ser verificada. Nenhuma confirmação de sucesso foi enviada.');
+      }
+      if (changes.costs !== undefined) {
+        const persistedCosts = await db.prepare('SELECT name, category, value, quantity, unit, subtotal FROM costs WHERE product_id=? ORDER BY id')
+          .all(product.id);
+        if (persistedCosts.length !== updatedCosts.length || persistedCosts.some((cost, index) =>
+          cost.name !== updatedCosts[index].name
+          || Number(cost.value) !== updatedCosts[index].value
+          || Number(cost.quantity) !== updatedCosts[index].quantity
+          || Number(cost.subtotal) !== updatedCosts[index].subtotal)) {
+          throw new Error('A composição de custos não pôde ser verificada. Nenhuma confirmação de sucesso foi enviada.');
+        }
       }
       const updatedName = changes.name || product.name;
       const message = `O produto ${updatedName} foi atualizado com sucesso.`;
@@ -1640,18 +2043,25 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
       result = { ok: true, name: updatedName, message: historySaved ? message : `${message} Não foi possível salvar esta confirmação no histórico.` };
     } else if (pending.name === 'create_product') {
       const args = pending.args;
+      const missing = missingProductCreationFields(args);
+      if (missing.length) throw new Error(`Ainda faltam informações para criar o produto: ${missing.join(', ')}.`);
       const quantity = args.quantity === undefined ? 1 : Number(args.quantity);
       const margin = args.desired_margin === undefined ? 30 : Number(args.desired_margin);
-      const manualPrice = args.manual_price === undefined ? 0 : Number(args.manual_price);
+      const manualPrice = Number(args.manual_price);
       if (!String(args.name || '').trim()) throw new Error('Informe o nome do produto.');
       if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(margin) || margin < 0 || margin >= 100) throw new Error('Quantidade ou margem inválida.');
-      if (!Number.isFinite(manualPrice) || manualPrice < 0) throw new Error('O preço deve ser zero ou maior.');
+      if (!Number.isFinite(manualPrice) || manualPrice <= 0) throw new Error('Informe um preço de venda maior que zero.');
       const costs = Array.isArray(args.costs) ? args.costs : [];
       for (const cost of costs) {
-        const value = Number(cost.value ?? 0);
+        const value = Number(cost.value);
         const costQuantity = Number(cost.quantity ?? 1);
-        if (!Number.isFinite(value) || value < 0 || !Number.isFinite(costQuantity) || costQuantity <= 0) throw new Error('Verifique os valores dos custos informados.');
+        if (typeof cost.name !== 'string' || !cost.name.trim()
+          || !Number.isFinite(value) || value < 0 || !Number.isFinite(costQuantity) || costQuantity <= 0) {
+          throw new Error('Verifique os nomes, valores e quantidades dos custos informados.');
+        }
       }
+      const costTotal = round(costs.reduce((sum, cost) => sum + Number(cost.value) * Number(cost.quantity ?? 1), 0));
+      const expectedUnitCost = round(costTotal / quantity);
       let categoryId = null;
       if (args.category) {
         categoryId = await ensureCategoryId(String(args.category).trim());
@@ -1671,16 +2081,33 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
           params: [cost.name || 'Custo', cost.category || 'Outros', value, costQuantity, cost.unit || 'un', value * costQuantity, identifier]
         });
       }
-      const costTotal = round(costs.reduce((sum, cost) => sum + Number(cost.value || 0) * Number(cost.quantity || 1), 0));
       const createdResults = await d1.batch(statements);
       if (Number(createdResults[0]?.meta?.changes) !== 1) {
         throw new Error('O produto não foi criado. Nenhuma confirmação de sucesso foi enviada.');
       }
-      const createdProduct = await db.prepare('SELECT id, name FROM products WHERE identifier=?').get(identifier);
-      if (!createdProduct || createdProduct.name !== String(args.name).trim()) {
+      const createdProduct = await db.prepare('SELECT * FROM products WHERE identifier=? AND deleted=0').get(identifier);
+      if (!createdProduct
+        || createdProduct.name !== String(args.name).trim()
+        || Number(createdProduct.quantity) !== quantity
+        || Number(createdProduct.manual_price) !== manualPrice
+        || Number(createdProduct.desired_margin) !== margin) {
         throw new Error('A criação não pôde ser verificada. Nenhuma confirmação de sucesso foi enviada.');
       }
-      const message = `O produto ${createdProduct.name} foi criado com sucesso.`;
+      const persistedCosts = await db.prepare('SELECT name, category, value, quantity, unit, subtotal FROM costs WHERE product_id=? ORDER BY id')
+        .all(createdProduct.id);
+      if (persistedCosts.length !== costs.length || persistedCosts.some((cost, index) =>
+        cost.name !== costs[index].name
+        || Number(cost.value) !== Number(costs[index].value)
+        || Number(cost.quantity) !== Number(costs[index].quantity ?? 1)
+        || Number(cost.subtotal) !== Number(costs[index].value) * Number(costs[index].quantity ?? 1))) {
+        throw new Error('O produto foi salvo, mas a composição dos custos não pôde ser verificada.');
+      }
+      const financial = await productFinancial(createdProduct);
+      if (Math.abs(Number(financial.unitCost) - expectedUnitCost) > 0.01
+        || Math.abs(Number(financial.salePrice) - manualPrice) > 0.01) {
+        throw new Error('O produto foi salvo, mas os valores financeiros não puderam ser verificados.');
+      }
+      const message = `Pronto! O ${createdProduct.name} foi cadastrado com custo de ${formatMoney(financial.unitCost)} e preço de venda de ${formatMoney(financial.salePrice)}.`;
       const historySaved = await persistAiMutationOutcome({
         userId: req.user.id,
         conversationId: pending.conversationId,
@@ -1688,12 +2115,16 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
         activityStatements: [{
           sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
             VALUES (?,'product_created','ia',NULL,?,'sucesso')`,
-          params: [createdProduct.id, JSON.stringify({ ...args, totalCost: costTotal })]
+          params: [createdProduct.id, JSON.stringify({ ...args, costs, totalCost: costTotal, unitCost: financial.unitCost, salePrice: financial.salePrice })]
         }]
       });
       result = { ok: true, name: createdProduct.name, message: historySaved ? message : `${message} Não foi possível salvar esta confirmação no histórico.` };
     }
-    await invalidateCache();
+    try {
+      await invalidateCache();
+    } catch (cacheError) {
+      console.error('AI action cache invalidation failed:', sanitizeProviderMessage(cacheError.message || cacheError.name));
+    }
     res.json(result);
   } catch (error) {
     const errorType = error instanceof D1Error ? 'd1_unavailable' : 'tool_execution';

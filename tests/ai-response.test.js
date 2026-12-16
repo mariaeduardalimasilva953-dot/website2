@@ -21,7 +21,10 @@ test('remove blocos técnicos de código', () => {
 });
 
 test('does not expose tool names or arguments returned as ordinary assistant text', () => {
-  const result = naturalResponse('Tool call: delete_product({"product_id":45})');
-  assert.doesNotMatch(result, /delete_product|product_id|arguments|\{|\}/i);
-  assert.match(result, /Nenhuma alteração foi confirmada ou executada/);
+  for (const name of ['delete_product', 'duplicate_product', 'list_costs', 'list_underperforming_products',
+    'get_business_report', 'list_conversations', 'delete_conversation', 'clear_conversation_history']) {
+    const result = naturalResponse(`Tool call: ${name}({"product_id":45})`);
+    assert.doesNotMatch(result, new RegExp(`${name}|product_id|arguments|[{}]`, 'i'));
+    assert.match(result, /Nenhuma alteração foi confirmada ou executada/);
+  }
 });
