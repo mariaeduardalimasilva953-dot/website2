@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
-  LayoutDashboard, Package, BarChart3, History, Settings, Search,
+  LayoutDashboard, Package, BarChart3, History, Settings, Search, Activity, Clock,
   Plus, ChevronRight, TrendingUp, Wallet,
   Layers3, CircleDollarSign, ArrowUpRight, ArrowDownRight, LogOut,
   Menu, X, Sparkles, Send, Copy, Trash2, Pencil, Check, XCircle, RefreshCw,
@@ -36,7 +36,8 @@ const routes = {
   '/assistant': 'ai',
   '/ai': 'ai',
   '/history': 'history',
-  '/settings': 'settings'
+  '/settings': 'settings',
+  '/ai-monitoring': 'ai-monitoring'
 };
 const routePaths = {
   dashboard: '/dashboard',
@@ -44,7 +45,8 @@ const routePaths = {
   reports: '/reports',
   ai: '/assistant',
   history: '/history',
-  settings: '/settings'
+  settings: '/settings',
+  'ai-monitoring': '/ai-monitoring'
 };
 const routeFromLocation = () => {
   const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
@@ -139,7 +141,7 @@ function Auth({ onReady }) {
   );
 }
 
-function Sidebar({ page, setPage, open, setOpen, onLogout }) {
+function Sidebar({ page, setPage, open, setOpen, onLogout, currentUser }) {
   const items = [
     ['dashboard', LayoutDashboard, 'Visão geral'],
     ['products', Package, 'Produtos'],
@@ -147,6 +149,7 @@ function Sidebar({ page, setPage, open, setOpen, onLogout }) {
     ['ai', Sparkles, 'Luxus'],
     ['history', History, 'Histórico']
   ];
+  if (currentUser?.is_admin) items.push(['ai-monitoring', Activity, 'Monitoramento da IA']);
   return (
     <>
       {open && <button className="mobile-overlay" onClick={() => setOpen(false)} aria-label="Fechar menu" />}
@@ -876,6 +879,142 @@ function HistoryPage({ onOpenConversation, onNewConversation }) {
   </div>;
 }
 
+function formatMonitorDate(value) {
+  if (!value) return '—';
+  const date = new Date(`${String(value).replace(' ', 'T')}Z`);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('pt-BR');
+}
+
+function AIMonitoringPage() {
+  const [summary, setSummary] = useState(null);
+  const [logs, setLogs] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [offset, setOffset] = useState(0);
+  const [filters, setFilters] = useState({ model: '', status: '', errorType: '', provider: '', feature: '', from: '', to: '' });
+  const [selectedId, setSelectedId] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [refreshKey, setRefreshKey] = useState(0);
+  const pageSize = 50;
+
+  useEffect(() => {
+    let active = true;
+    const query = new URLSearchParams({ limit: String(pageSize), offset: String(offset) });
+    Object.entries(filters).forEach(([key, value]) => { if (value) query.set(key, value); });
+    setLoading(true);
+    setError('');
+    Promise.all([
+      api('/api/admin/ai/monitoring'),
+      api(`/api/admin/ai/logs?${query}`)
+    ]).then(([monitoring, result]) => {
+      if (!active) return;
+      setSummary(monitoring.summary);
+      setLogs(result.logs);
+      setTotal(result.total);
+      setSelectedId(current => result.logs.some(log => log.id === current) ? current : null);
+    }).catch(err => {
+      if (active) setError(err.message);
+    }).finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => { active = false; };
+  }, [filters, offset, refreshKey]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setRefreshKey(value => value + 1), 30000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const updateFilter = (key, value) => {
+    setOffset(0);
+    setFilters(current => ({ ...current, [key]: value }));
+  };
+  const selectedLog = logs.find(log => log.id === selectedId);
+  const statusLabels = {
+    healthy: 'IA funcionando',
+    degraded: 'IA funcionando com falhas ou fallback',
+    unavailable: 'IA indisponível',
+    unknown: 'Aguardando chamadas reais'
+  };
+  const modelOptions = [...new Set([...(summary?.models || []).map(model => model.model), filters.model].filter(Boolean))];
+  const errorTypes = [
+    'invalid_request', 'model_incompatible', 'invalid_api_key', 'access_denied', 'model_not_found',
+    'timeout', 'rate_limit', 'provider_error', 'provider_unavailable', 'empty_response', 'invalid_response',
+    'connection_error', 'missing_api_key', 'tool_interpretation', 'tool_execution', 'd1_unavailable', 'internal_error'
+  ];
+
+  return <div className="page ai-monitoring-page">
+    <header className="page-header"><div><p>Operação e diagnóstico</p><h1>Monitoramento da IA</h1></div><button className="secondary" onClick={() => setRefreshKey(value => value + 1)}><RefreshCw size={15} />Atualizar</button></header>
+    {error && <div className="ai-monitor-error" role="alert">{error}</div>}
+    {summary && <section className={`ai-monitor-status ${summary.status}`} role="status">
+      <div><strong>{statusLabels[summary.status] || statusLabels.unknown}</strong><p>{summary.alert?.message || 'Estado calculado a partir das chamadas reais; nenhuma chamada de teste é executada.'}</p></div>
+      <div className="ai-monitor-last-events">
+        <small>{summary.lastSuccessfulCall ? `Último sucesso: ${formatMonitorDate(summary.lastSuccessfulCall)}` : 'Ainda não há sucesso registrado'}</small>
+        <small>{summary.lastFailure ? `Última falha: ${formatMonitorDate(summary.lastFailure)}` : 'Ainda não há falhas registradas'}</small>
+      </div>
+    </section>}
+    {summary && <section className="metrics ai-monitor-metrics">
+      <Metric label="Chamadas ao provedor" value={summary.totalCalls.toLocaleString('pt-BR')} icon={Activity} />
+      <Metric label="Chamadas bem-sucedidas" value={summary.successfulCalls.toLocaleString('pt-BR')} icon={Check} tone="green" />
+      <Metric label="Chamadas com erro" value={summary.failedCalls.toLocaleString('pt-BR')} icon={XCircle} />
+      <Metric label="Taxa de sucesso" value={`${summary.successRate}%`} icon={Activity} />
+      <Metric label="Tokens registrados" value={summary.totalTokens.toLocaleString('pt-BR')} icon={Wallet} />
+      <Metric label="Tempo médio" value={`${summary.averageDurationMs.toLocaleString('pt-BR')} ms`} icon={Clock} />
+      <Metric label="Fallbacks acionados" value={summary.fallbackCount.toLocaleString('pt-BR')} icon={RefreshCw} />
+      <Metric label="Transcrições Whisper" value={`${summary.transcriptionCount.toLocaleString('pt-BR')} · ${summary.transcriptionErrors} falhas`} icon={Mic} />
+      <Metric label="Tempo médio de transcrição" value={`${summary.transcriptionAverageDurationMs.toLocaleString('pt-BR')} ms`} icon={Clock} />
+      <Metric label="Falhas de tradução de áudio" value={summary.translationErrors.toLocaleString('pt-BR')} icon={XCircle} />
+      <Metric label="Erros internos do backend" value={summary.internalErrors.toLocaleString('pt-BR')} icon={XCircle} />
+      <Metric label="Respostas finais não entregues" value={summary.undeliveredResponses.toLocaleString('pt-BR')} icon={XCircle} />
+    </section>}
+    {summary && <p className="ai-monitor-note">Tokens somam somente valores retornados pela Groq; chamadas sem métricas de uso aparecem como “—” no detalhe.</p>}
+    {summary && <section className="panel ai-monitor-models">
+      <div className="panel-head"><div><p>Disponibilidade observada</p><h3>Modelos configurados</h3></div><small>Atualizado por chamadas reais, sem sondagem</small></div>
+      <div className="ai-monitor-model-grid">{summary.models.map(model => <article key={model.model}>
+        <strong>{model.model}</strong><span>{model.role === 'principal' ? 'Principal' : model.role === 'transcription' ? 'Transcrição (Whisper)' : 'Fallback'}</span>
+        <small>{model.status === 'success' ? 'Última chamada bem-sucedida' : model.status === 'error' ? `Última chamada falhou${model.lastErrorType ? `: ${model.lastErrorType}` : ''}` : 'Nenhuma chamada registrada'}</small>
+        <time>{formatMonitorDate(model.lastCallAt)}</time>
+      </article>)}</div>
+    </section>}
+    <section className="panel ai-monitor-log-panel">
+      <div className="panel-head"><div><p>Chamadas reais · retenção de 90 dias</p><h3>Histórico de logs</h3></div><small>{total.toLocaleString('pt-BR')} registros</small></div>
+      <div className="ai-monitor-filters">
+        <label>Modelo<select value={filters.model} onChange={event => updateFilter('model', event.target.value)}><option value="">Todos</option>{modelOptions.map(model => <option key={model} value={model}>{model}</option>)}</select></label>
+        <label>Provedor<select value={filters.provider} onChange={event => updateFilter('provider', event.target.value)}><option value="">Todos</option><option value="groq">Groq</option><option value="luxus-backend">Backend Luxus</option></select></label>
+        <label>Status<select value={filters.status} onChange={event => updateFilter('status', event.target.value)}><option value="">Todos</option><option value="success">Sucesso</option><option value="error">Erro</option></select></label>
+        <label>Tipo de erro<select value={filters.errorType} onChange={event => updateFilter('errorType', event.target.value)}><option value="">Todos</option>{errorTypes.map(type => <option key={type} value={type}>{type.replaceAll('_', ' ')}</option>)}</select></label>
+        <label>Funcionalidade<select value={filters.feature} onChange={event => updateFilter('feature', event.target.value)}><option value="">Todas</option><option value="chat">Conversa</option><option value="audio_transcription">Transcrição Whisper</option><option value="audio_translation">Tradução de áudio</option><option value="tool_interpretation">Interpretação de ferramenta</option><option value="tool_execution">Execução de ferramenta</option></select></label>
+        <label>De<input type="date" value={filters.from} onChange={event => updateFilter('from', event.target.value)} /></label>
+        <label>Até<input type="date" value={filters.to} onChange={event => updateFilter('to', event.target.value)} /></label>
+        <button className="text-button ai-monitor-clear" onClick={() => { setOffset(0); setFilters({ model: '', status: '', errorType: '', provider: '', feature: '', from: '', to: '' }); }}>Limpar filtros</button>
+      </div>
+      {loading && !logs.length ? <PageLoading /> : <div className="ai-monitor-table-wrap">
+        <table className="ai-monitor-table">
+          <thead><tr><th>Horário</th><th>Modelo</th><th>Provedor</th><th>Status</th><th>Tokens</th><th>Duração</th><th>Funcionalidade</th></tr></thead>
+          <tbody>{logs.map(log => <tr key={log.id} className={selectedId === log.id ? 'selected' : ''} onClick={() => setSelectedId(current => current === log.id ? null : log.id)} tabIndex={0} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') setSelectedId(current => current === log.id ? null : log.id); }}>
+            <td>{formatMonitorDate(log.created_at)}</td><td>{log.response_model || log.model}</td><td>{log.provider}</td><td><span className={`ai-monitor-badge ${log.status}`}>{log.status === 'success' ? 'Sucesso' : 'Erro'}</span></td><td>{log.total_tokens ?? '—'}</td><td>{log.duration_ms} ms</td><td>{log.feature}</td>
+          </tr>)}</tbody>
+        </table>
+        {!logs.length && <p className="ai-monitor-empty">{loading ? 'Carregando logs…' : 'Nenhum registro corresponde aos filtros.'}</p>}
+      </div>}
+      <div className="ai-monitor-pagination"><button className="secondary" disabled={offset === 0 || loading} onClick={() => setOffset(value => Math.max(0, value - pageSize))}>Anteriores</button><span>{total ? `${offset + 1}–${Math.min(offset + pageSize, total)} de ${total}` : '0 registros'}</span><button className="secondary" disabled={offset + pageSize >= total || loading} onClick={() => setOffset(value => value + pageSize)}>Próximos</button></div>
+    </section>
+    {selectedLog && <section className="panel ai-monitor-details">
+      <div className="panel-head"><div><p>Detalhes técnicos</p><h3>{selectedLog.response_model || selectedLog.model} · {selectedLog.status === 'success' ? 'Sucesso' : selectedLog.error_type || 'Erro'}</h3></div><button className="text-button" onClick={() => setSelectedId(null)}>Fechar</button></div>
+      <dl>
+        <div><dt>Requisição</dt><dd>{selectedLog.request_id}</dd></div><div><dt>ID do provedor</dt><dd>{selectedLog.provider_request_id || 'Não fornecido'}</dd></div>
+        <div><dt>Correlação / operação</dt><dd>{selectedLog.correlation_id || selectedLog.operation_id}</dd></div><div><dt>Provedor / funcionalidade</dt><dd>{selectedLog.provider} · {selectedLog.feature}</dd></div>
+        <div><dt>HTTP / duração</dt><dd>{selectedLog.http_status ?? '—'} · {selectedLog.duration_ms} ms</dd></div>
+        <div><dt>Resposta final entregue</dt><dd>{selectedLog.final_response_delivered === 1 ? 'Sim' : selectedLog.final_response_delivered === 0 ? 'Não' : 'Pendente ou não aplicável'}</dd></div>
+        <div><dt>Tokens entrada / saída / total</dt><dd>{selectedLog.input_tokens ?? '—'} / {selectedLog.output_tokens ?? '—'} / {selectedLog.total_tokens ?? '—'}</dd></div>
+        <div><dt>Fallback</dt><dd>{selectedLog.fallback_triggered ? `Acionou → ${selectedLog.fallback_model || 'modelo seguinte'}` : selectedLog.fallback_used ? `Modelo alternativo usado: ${selectedLog.fallback_model || selectedLog.model}` : 'Não acionado'}</dd></div>
+        <div><dt>Conversa / tentativa</dt><dd>{selectedLog.conversation_id || '—'} · {selectedLog.attempt}</dd></div>
+        {selectedLog.error_message && <div className="ai-monitor-error-detail"><dt>Mensagem técnica sanitizada</dt><dd>{selectedLog.error_message}</dd></div>}
+      </dl>
+    </section>}
+  </div>;
+}
+
 function SettingsPage() {
   const [status, setStatus] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -984,13 +1123,14 @@ function App() {
   if (ready === 'connection-error') return <main className="auth-page auth-error-page"><PageError message={authError} onRetry={retryAuth} /></main>;
   if (ready === null || ready === 'checking') return <div className="loading-screen"><div className="loader" /><span className="sr-only">Verificando acesso</span></div>;
   if (ready === 'login' || ready === false) return <Auth onReady={() => setReady(true)} />;
-  return <div className="app-shell"><Sidebar page={page} setPage={navigate} open={sidebarOpen} setOpen={setSidebarOpen} onLogout={logout} /><main className="main"><div className="mobile-header"><button className="icon-button" onClick={() => setSidebarOpen(true)} aria-label="Abrir menu"><Menu size={20} /></button><div className="brand-inline"><div className="brand-mark">L</div><strong>Lucro</strong></div><span className="mobile-header-spacer" aria-hidden="true" /></div>
+  return <div className="app-shell"><Sidebar page={page} setPage={navigate} open={sidebarOpen} setOpen={setSidebarOpen} onLogout={logout} currentUser={currentUser} /><main className="main"><div className="mobile-header"><button className="icon-button" onClick={() => setSidebarOpen(true)} aria-label="Abrir menu"><Menu size={20} /></button><div className="brand-inline"><div className="brand-mark">L</div><strong>Lucro</strong></div><span className="mobile-header-spacer" aria-hidden="true" /></div>
     {logoutError && <div className="form-error action-error" role="alert">{logoutError}</div>}
     {page === 'dashboard' && <Dashboard setPage={navigate} setProductModal={v => { setEditingProduct(null); setProductModal(v); }} />}
     {page === 'products' && <Products refreshKey={productsVersion} isAdmin={Boolean(currentUser?.is_admin)} onProductsChanged={() => setProductsVersion(value => value + 1)} setProductModal={setProductModal} setEditingProduct={setEditingProduct} setDetailProduct={setDetailProduct} />}
     {page === 'reports' && <Reports />}
     {page === 'ai' && <AIChat conversationId={chatConversationId} onConversationCreated={id => navigate('ai', id)} onConversationDeleted={() => navigate('ai')} />}
     {page === 'history' && <HistoryPage onOpenConversation={id => navigate('ai', id)} onNewConversation={() => navigate('ai')} />}
+    {page === 'ai-monitoring' && (currentUser?.is_admin ? <AIMonitoringPage /> : <NotFound onHome={() => navigate('dashboard')} />)}
     {page === 'settings' && <SettingsPage />}
     {page === 'not-found' && <NotFound onHome={() => navigate('dashboard')} />}
   </main>{productModal && <ProductModal product={editingProduct} onClose={() => setProductModal(false)} onSaved={() => { setProductModal(false); setProductsVersion(value => value + 1); }} />}{detailProduct && <ProductDetailsModal product={detailProduct} onClose={() => setDetailProduct(null)} onEdit={() => { setEditingProduct(detailProduct); setDetailProduct(null); setProductModal(true); }} />}</div>;

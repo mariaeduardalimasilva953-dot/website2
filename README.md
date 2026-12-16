@@ -25,7 +25,7 @@ Configure no ambiente Vercel, para cada ambiente de implantação:
 
 - `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_D1_DATABASE_ID` e `CLOUDFLARE_API_TOKEN` para a persistência D1.
 - `UPSTASH_REDIS_REST_URL` e `UPSTASH_REDIS_REST_TOKEN` para cache.
-- `GROQ_API_KEY` e `GROQ_MODEL` para o Luxus e `GROQ_TRANSCRIPTION_MODEL` (opcional) para transcrição.
+- `GROQ_API_KEY` e `GROQ_MODEL` para o Luxus, `GROQ_FALLBACK_MODELS` (opcional; modelos separados por vírgula) para fallbacks e `GROQ_TRANSCRIPTION_MODEL` (opcional) para transcrição.
 
 Não coloque `.env`, banco legado ou credenciais no bundle; `.vercelignore` exclui esses arquivos. O armazenamento de áudio em funções Vercel está limitado a 4 MB por causa do limite de payload da plataforma; localmente continua limitado a 20 MB.
 
@@ -49,3 +49,13 @@ Outras integrações configuradas no `.env` são usadas pelo backend:
 - Catálogo: administradores podem excluir todos os produtos com uma prévia que informa a quantidade e confirmação explícita. A operação remove os custos relacionados em transação e registra a quantidade no histórico de atividades.
 - Upstash Redis: cache com fallback; confirmações de alterações e exclusões em lote exigem Redis disponível, expiram automaticamente e são consumidas com `GETDEL` para evitar repetição em instâncias serverless.
 - Cloudflare: credenciais protegidas no backend.
+
+## Monitoramento da IA
+
+Administradores autenticados podem abrir **Monitoramento da IA** pelo menu lateral ou acessar `/ai-monitoring`. Os endpoints administrativos exigem sessão válida e `is_admin`; os registros não ficam acessíveis a usuários comuns.
+
+Cada tentativa real à Groq gera um registro remoto em Cloudflare D1 com modelo solicitado/retornado, status HTTP, duração, uso de tokens informado pelo provedor, funcionalidade, IDs de requisição/operação, fallback, entrega da resposta final e mensagem de erro sanitizada. O conteúdo da conversa, áudio, chaves e dados pessoais não são copiados para os logs. Os eventos de transcrição Whisper e tradução têm funcionalidades próprias e filtros separados. Quando o provedor não informa tokens (por exemplo, em algumas respostas de áudio), esses campos ficam vazios em vez de estimados.
+
+A tabela e os índices de monitoramento são criados automaticamente em D1 no início local ou no primeiro uso da função Vercel. Os logs mantêm 90 dias; registros expirados são removidos durante a gravação, e consultas do painel limitam os resultados ao mesmo período.
+
+`GROQ_MODEL` define o modelo principal. Sem `GROQ_FALLBACK_MODELS`, o Luxus tenta, em ordem, `openai/gpt-oss-20b` e `openai/gpt-oss-safeguard-20b`; a variável pode substituir essa lista usando IDs separados por vírgula. São feitas no máximo três tentativas por etapa, sem repetir o mesmo modelo. Chave inválida e acesso negado não acionam fallback, pois trocar de modelo não corrige esses erros. O painel indica disponibilidade a partir de chamadas reais; ele não faz chamadas de teste ao provedor. Um ID não utilizado ainda aparece como “nenhuma chamada registrada”, não como confirmação de disponibilidade.

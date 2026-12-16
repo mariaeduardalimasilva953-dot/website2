@@ -6,6 +6,7 @@ const path = require('path');
 const { round, calculateFinancials } = require('./lib/calculations');
 const { naturalResponse } = require('./lib/ai-response');
 const { MAX_AUDIO_BYTES, audioExtension, hasAudioSignature, needsPortugueseTranslation } = require('./lib/audio-transcription');
+const { AiProviderError, AiResponseError, getModelChain, requestGroqWithFallback, sanitizeProviderMessage } = require('./lib/ai-monitor');
 const { D1Client, D1Error } = require('./lib/d1-client');
 const { createRedisStateStore, RedisStateError } = require('./lib/upstash-state');
 const { jsPDF } = require('jspdf');
@@ -41,6 +42,170 @@ const pendingState = createRedisStateStore({
   url: process.env.UPSTASH_REDIS_REST_URL,
   token: process.env.UPSTASH_REDIS_REST_TOKEN
 });
+
+const aiMonitoringSchemaStatements = [
+  `CREATE TABLE IF NOT EXISTS ai_call_logs (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL,
+    correlation_id TEXT,
+    request_id TEXT NOT NULL,
+    provider_request_id TEXT,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    response_model TEXT,
+    feature TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('success', 'error')),
+    final_response_delivered INTEGER,
+    http_status INTEGER,
+    duration_ms INTEGER NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    total_tokens INTEGER,
+    fallback_triggered INTEGER NOT NULL DEFAULT 0,
+    fallback_used INTEGER NOT NULL DEFAULT 0,
+    fallback_model TEXT,
+    error_type TEXT,
+    error_message TEXT,
+    conversation_id TEXT,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_ai_call_logs_created_at ON ai_call_logs(created_at)',
+  'CREATE INDEX IF NOT EXISTS idx_ai_call_logs_model_status ON ai_call_logs(model, status)',
+  'CREATE INDEX IF NOT EXISTS idx_ai_call_logs_feature ON ai_call_logs(feature)',
+  'CREATE INDEX IF NOT EXISTS idx_ai_call_logs_correlation ON ai_call_logs(correlation_id, provider)',
+  'CREATE INDEX IF NOT EXISTS idx_ai_call_logs_operation ON ai_call_logs(operation_id)'
+];
+let aiMonitoringSchemaPromise;
+
+async function ensureAiMonitoringSchema() {
+  if (!aiMonitoringSchemaPromise) {
+    aiMonitoringSchemaPromise = d1.batch(aiMonitoringSchemaStatements.map(sql => ({ sql }))).catch(error => {
+      aiMonitoringSchemaPromise = null;
+      throw error;
+    });
+  }
+  await aiMonitoringSchemaPromise;
+}
+
+function databaseTimestamp(value = new Date()) {
+  return value.toISOString().replace('T', ' ').replace('Z', '');
+}
+
+async function recordAiAttempt(record) {
+  await ensureAiMonitoringSchema();
+  await d1.batch([
+    {
+      sql: `INSERT INTO ai_call_logs(
+        id, operation_id, correlation_id, request_id, provider_request_id, provider, model, response_model, feature, status,
+        final_response_delivered,
+        http_status, duration_ms, input_tokens, output_tokens, total_tokens, fallback_triggered, fallback_used, fallback_model,
+        error_type, error_message, conversation_id, attempt, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [
+        crypto.randomUUID(), record.operationId, record.correlationId || null, record.requestId, record.providerRequestId,
+        record.provider, record.model, record.responseModel || null, record.feature, record.status,
+        record.finalResponseDelivered === undefined ? null : record.finalResponseDelivered ? 1 : 0,
+        record.httpStatus, record.durationMs,
+        record.inputTokens, record.outputTokens, record.totalTokens, record.fallbackTriggered ? 1 : 0,
+        record.fallbackUsed ? 1 : 0, record.fallbackModel, record.errorType, record.errorMessage ? sanitizeProviderMessage(record.errorMessage) : null,
+        record.conversationId || null, record.attempt, databaseTimestamp(new Date(record.createdAt))
+      ]
+    },
+    { sql: "DELETE FROM ai_call_logs WHERE created_at < datetime('now', '-90 days')" }
+  ]);
+}
+
+async function recordAiBackendFailure({ feature, errorType, errorMessage, model, conversationId, correlationId, durationMs = 0 }) {
+  const operationId = crypto.randomUUID();
+  const requestId = crypto.randomUUID();
+  await recordAiAttempt({
+    operationId,
+    correlationId,
+    requestId,
+    providerRequestId: null,
+    provider: 'luxus-backend',
+    model: model || 'not_applicable',
+    responseModel: null,
+    feature,
+    status: 'error',
+    finalResponseDelivered: false,
+    httpStatus: null,
+    durationMs,
+    inputTokens: null,
+    outputTokens: null,
+    totalTokens: null,
+    fallbackTriggered: false,
+    fallbackUsed: false,
+    fallbackModel: null,
+    errorType,
+    errorMessage,
+    conversationId,
+    attempt: 1,
+    createdAt: new Date().toISOString()
+  });
+  return requestId;
+}
+
+async function trackedGroqRequest({ endpoint = 'https://api.groq.com/openai/v1/chat/completions', feature, primaryModel, fallbackModels, conversationId, correlationId, timeoutMs, buildRequest, validateResponse }) {
+  await ensureAiMonitoringSchema();
+  return requestGroqWithFallback({
+    endpoint,
+    apiKey: process.env.GROQ_API_KEY,
+    primaryModel,
+    fallbackModels,
+    feature,
+    conversationId,
+    correlationId,
+    timeoutMs,
+    buildRequest,
+    validateResponse,
+    recordAttempt: async record => {
+      try {
+        await recordAiAttempt({ ...record, correlationId });
+      } catch (error) {
+        if (error instanceof D1Error) error.requestId = record.requestId;
+        throw error;
+      }
+    }
+  });
+}
+
+async function markAiResponseDelivered(correlationId, delivered) {
+  if (!correlationId) return;
+  await ensureAiMonitoringSchema();
+  await d1.batch([{
+    sql: "UPDATE ai_call_logs SET final_response_delivered=? WHERE correlation_id=? AND provider='groq'",
+    params: [delivered ? 1 : 0, correlationId]
+  }]);
+}
+
+function validateChatCompletion(data) {
+  const message = data?.choices?.[0]?.message;
+  if (!message || (message.content !== null && message.content !== undefined && typeof message.content !== 'string')) {
+    throw new AiResponseError('invalid_response', 'The provider response did not contain a valid chat message.', 200);
+  }
+  if (message.tool_calls !== undefined && !Array.isArray(message.tool_calls)) {
+    throw new AiResponseError('invalid_response', 'The provider returned an invalid tool call list.', 200);
+  }
+  if (!String(message.content || '').trim() && !message.tool_calls?.length) {
+    throw new AiResponseError('empty_response', 'The provider returned an empty chat message.', 200);
+  }
+  for (const call of message.tool_calls || []) {
+    if (call?.type !== 'function' || typeof call.function?.name !== 'string' || typeof call.function?.arguments !== 'string') {
+      throw new AiResponseError('tool_interpretation', 'A resposta da IA contém uma chamada de ferramenta inválida.', 200);
+    }
+    if (!aiTools.some(tool => tool.function.name === call.function.name)) {
+      throw new AiResponseError('tool_interpretation', 'A resposta da IA contém uma ferramenta desconhecida.', 200);
+    }
+    try {
+      const args = JSON.parse(call.function.arguments || '{}');
+      if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be an object.');
+    } catch {
+      throw new AiResponseError('tool_interpretation', 'A IA retornou argumentos inválidos para uma ferramenta.', 200);
+    }
+  }
+}
 
 function conversationTitle(message) {
   const title = String(message || '').replace(/\s+/g, ' ').trim();
@@ -824,56 +989,117 @@ app.post('/api/ai/transcribe', authRequired, (req, res, next) => {
     return res.status(415).json({ error: 'O conteúdo enviado não parece ser um áudio válido. Grave novamente e tente enviar.' });
   }
   const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey) return res.status(503).json({ error: 'A transcrição de áudio não está configurada.' });
+  const correlationId = crypto.randomUUID();
+  const transcriptionModel = process.env.GROQ_TRANSCRIPTION_MODEL || 'whisper-large-v3-turbo';
+  if (!apiKey) {
+    const requestId = await recordAiBackendFailure({
+      feature: 'audio_transcription',
+      errorType: 'missing_api_key',
+      errorMessage: 'GROQ_API_KEY is not configured.',
+      model: transcriptionModel,
+      correlationId
+    });
+    return res.status(503).json({
+      error: 'A transcrição está indisponível: a chave de API não está configurada.',
+      errorType: 'missing_api_key',
+      requestId
+    });
+  }
 
   try {
-    const form = new FormData();
-    form.append('file', new Blob([req.body], { type: mimeType }), `mensagem.${extension}`);
-    form.append('model', process.env.GROQ_TRANSCRIPTION_MODEL || 'whisper-large-v3-turbo');
-    form.append('response_format', 'verbose_json');
-    form.append('temperature', '0');
-    form.append('prompt', 'Mensagem de voz para Luxus, assistente pessoal de gestão de negócio. Transcreva no idioma falado e preserve fielmente nomes de produtos, valores em reais, quantidades, margens e percentuais.');
-
-    const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}` },
-      body: form,
-      signal: AbortSignal.timeout(process.env.VERCEL === '1' ? 25000 : 45000)
+    const { data } = await trackedGroqRequest({
+      endpoint: 'https://api.groq.com/openai/v1/audio/transcriptions',
+      feature: 'audio_transcription',
+      primaryModel: transcriptionModel,
+      fallbackModels: [],
+      correlationId,
+      timeoutMs: process.env.VERCEL === '1' ? 25000 : 45000,
+      buildRequest: model => {
+        const form = new FormData();
+        form.append('file', new Blob([req.body], { type: mimeType }), `mensagem.${extension}`);
+        form.append('model', model);
+        form.append('response_format', 'verbose_json');
+        form.append('temperature', '0');
+        form.append('prompt', 'Mensagem de voz para Luxus, assistente pessoal de gestão de negócio. Transcreva no idioma falado e preserve fielmente nomes de produtos, valores em reais, quantidades, margens e percentuais.');
+        return { method: 'POST', body: form };
+      },
+      validateResponse: response => {
+        if (typeof response?.text !== 'string') {
+          throw new AiResponseError('invalid_response', 'The transcription response did not contain text.', 200);
+        }
+        if (!response.text.trim()) throw new AiResponseError('empty_response', 'No speech was detected in the audio.', 200);
+      }
     });
-    const data = await response.json().catch(() => null);
-    if (!response.ok) {
-      if (response.status === 429) return res.status(503).json({ error: 'A transcrição está temporariamente ocupada. Tente novamente em instantes.' });
-      return res.status(502).json({ error: 'Não foi possível transcrever o áudio. Tente gravar novamente.' });
-    }
-    const transcript = typeof data?.text === 'string' ? data.text.trim() : '';
-    if (!transcript) return res.status(422).json({ error: 'Não consegui identificar uma fala nesse áudio. Tente gravar novamente em um local mais silencioso.' });
+    const transcript = data.text.trim();
     let translation = '';
     if (needsPortugueseTranslation(data.language)) {
-      const translationResponse = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
-          messages: [
-            { role: 'system', content: 'Traduza a mensagem do usuário para português do Brasil. Preserve fielmente nomes próprios, nomes de produtos, valores, moedas, quantidades, percentuais e a intenção. Retorne somente a tradução, sem introdução, aspas ou comentários.' },
-            { role: 'user', content: transcript }
-          ],
-          temperature: 0.1
+      const { data: translated } = await trackedGroqRequest({
+        feature: 'audio_translation',
+        primaryModel: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+        fallbackModels: process.env.GROQ_FALLBACK_MODELS,
+        correlationId,
+        timeoutMs: process.env.VERCEL === '1' ? 20000 : 30000,
+        buildRequest: model => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: 'system', content: 'Traduza a mensagem do usuário para português do Brasil. Preserve fielmente nomes próprios, nomes de produtos, valores, moedas, quantidades, percentuais e a intenção. Retorne somente a tradução, sem introdução, aspas ou comentários.' },
+              { role: 'user', content: transcript }
+            ],
+            temperature: 0.1
+          })
         }),
-        signal: AbortSignal.timeout(process.env.VERCEL === '1' ? 20000 : 30000)
+        validateResponse: response => {
+          if (typeof response?.choices?.[0]?.message?.content !== 'string') {
+            throw new AiResponseError('invalid_response', 'The translation response did not contain text.', 200);
+          }
+          if (!response.choices[0].message.content.trim()) {
+            throw new AiResponseError('empty_response', 'The translation response was empty.', 200);
+          }
+        }
       });
-      const translated = await translationResponse.json().catch(() => null);
-      if (!translationResponse.ok) {
-        return res.status(502).json({ error: 'Não foi possível traduzir o áudio para português. Tente novamente.' });
-      }
       translation = typeof translated?.choices?.[0]?.message?.content === 'string'
         ? translated.choices[0].message.content.trim()
         : '';
-      if (!translation) return res.status(502).json({ error: 'A tradução do áudio ficou vazia. Tente novamente.' });
     }
+    await markAiResponseDelivered(correlationId, true);
     return res.json({ transcript, translation, language: data.language || '' });
-  } catch {
-    return res.status(502).json({ error: 'O serviço de transcrição está indisponível. Tente novamente.' });
+  } catch (error) {
+    if (error instanceof D1Error) {
+      return res.status(503).json({
+        error: 'Cloudflare D1 está indisponível; não foi possível persistir o log da chamada de áudio.',
+        errorType: 'd1_unavailable',
+        requestId: error.requestId || null
+      });
+    }
+    if (error instanceof AiProviderError) {
+      try {
+        await markAiResponseDelivered(correlationId, false);
+      } catch (logError) {
+        if (!(logError instanceof D1Error)) throw logError;
+        return res.status(503).json({
+          error: 'Cloudflare D1 está indisponível; não foi possível atualizar o estado do log.',
+          errorType: 'd1_unavailable',
+          requestId: error.requestId
+        });
+      }
+      return res.status(502).json({ error: error.message, errorType: error.errorType, requestId: error.requestId });
+    }
+    const requestId = await recordAiBackendFailure({
+      feature: 'audio_transcription',
+      errorType: 'internal_error',
+      errorMessage: error.message,
+      model: transcriptionModel,
+      correlationId
+    });
+    await markAiResponseDelivered(correlationId, false);
+    return res.status(500).json({
+      error: 'Falha interna ao processar o áudio. Consulte o monitoramento administrativo.',
+      errorType: 'internal_error',
+      requestId
+    });
   }
 });
 
@@ -891,7 +1117,22 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
     return res.status(400).json({ error: 'A transcrição original do áudio é obrigatória.' });
   }
   const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey) return res.status(503).json({ error: 'A integração Groq não está configurada.' });
+  const primaryModel = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+  const correlationId = crypto.randomUUID();
+  if (!apiKey) {
+    const requestId = await recordAiBackendFailure({
+      feature: 'chat',
+      errorType: 'missing_api_key',
+      errorMessage: 'GROQ_API_KEY is not configured.',
+      model: primaryModel,
+      correlationId
+    });
+    return res.status(503).json({
+      error: 'O Luxus está indisponível: a chave de API não está configurada.',
+      errorType: 'missing_api_key',
+      requestId
+    });
+  }
 
   await migrateLegacyConversations(req.user.id);
   let threadId = typeof req.body.conversationId === 'string' ? req.body.conversationId : '';
@@ -923,15 +1164,24 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
     ...history.map(row => ({ role: row.role === 'assistant' ? 'assistant' : 'user', content: row.content }))
   ];
 
+  let lastModel = primaryModel;
   try {
-    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile', messages, tools: aiTools, tool_choice: 'auto', temperature: 0.2 }),
-      signal: AbortSignal.timeout(process.env.VERCEL === '1' ? 20000 : 30000)
+    const initialRequest = await trackedGroqRequest({
+      feature: 'chat',
+      primaryModel,
+      fallbackModels: process.env.GROQ_FALLBACK_MODELS,
+      conversationId: threadId,
+      correlationId,
+      timeoutMs: process.env.VERCEL === '1' ? 20000 : 30000,
+      buildRequest: model => ({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, messages, tools: aiTools, tool_choice: 'auto', temperature: 0.2 })
+      }),
+      validateResponse: validateChatCompletion
     });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error?.message || 'Falha no serviço Groq.');
+    const data = initialRequest.data;
+    lastModel = initialRequest.model;
     const choice = data.choices?.[0];
     let assistantContent = choice?.message?.content || '';
     const toolCalls = choice?.message?.tool_calls || [];
@@ -947,7 +1197,15 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
       for (const call of toolCalls) {
         const name = call.function.name;
         let args;
-        try { args = JSON.parse(call.function.arguments || '{}'); } catch { args = {}; }
+        try {
+          args = JSON.parse(call.function.arguments || '{}');
+          if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be an object.');
+        } catch {
+          throw new AiResponseError('tool_interpretation', 'A IA retornou argumentos inválidos para uma ferramenta.', 200);
+        }
+        if (!aiTools.some(tool => tool.function.name === name)) {
+          throw new AiResponseError('tool_interpretation', 'A IA solicitou uma ferramenta desconhecida.', 200);
+        }
         if (['create_product', 'update_product', 'delete_product'].includes(name)) {
           const target = name === 'update_product' || name === 'delete_product' ? await findProduct(args) : null;
           if (name !== 'create_product' && !target) {
@@ -1001,18 +1259,22 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
       }
 
       if (!confirmations.length) {
-        const finalResponse = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
-            messages,
-            temperature: 0.2
+        const finalRequest = await trackedGroqRequest({
+          feature: 'chat',
+          primaryModel,
+          fallbackModels: process.env.GROQ_FALLBACK_MODELS,
+          conversationId: threadId,
+          correlationId,
+          timeoutMs: process.env.VERCEL === '1' ? 20000 : 30000,
+          buildRequest: model => ({
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model, messages, temperature: 0.2 })
           }),
-          signal: AbortSignal.timeout(process.env.VERCEL === '1' ? 20000 : 30000)
+          validateResponse: validateChatCompletion
         });
-        const finalData = await finalResponse.json();
-        if (!finalResponse.ok) throw new Error(finalData.error?.message || 'Falha ao interpretar o resultado.');
+        const finalData = finalRequest.data;
+        lastModel = finalRequest.model;
         assistantContent = naturalResponse(finalData.choices?.[0]?.message?.content);
       } else {
         assistantContent = confirmations.map(item =>
@@ -1028,21 +1290,59 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
     assistantContent = naturalResponse(assistantContent);
     await d1.batch([
       { sql: 'INSERT INTO conversations(role, content, thread_id, user_id) VALUES (?, ?, ?, ?)', params: ['assistant', assistantContent, threadId, req.user.id] },
-      { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] }
+      { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] },
+      { sql: "UPDATE ai_call_logs SET final_response_delivered=1 WHERE correlation_id=? AND provider='groq'", params: [correlationId] }
     ]);
     res.json({ reply: assistantContent, confirmations, conversationId: threadId });
   } catch (error) {
     if (error instanceof D1Error) {
-      return res.status(503).json({ error: 'Não foi possível gravar a conversa no armazenamento D1.' });
+      return res.status(503).json({
+        error: 'Não foi possível gravar a conversa ou o log remoto no Cloudflare D1.',
+        errorType: 'd1_unavailable',
+        requestId: error.requestId || null
+      });
     }
-    if (error instanceof RedisStateError) {
-      return res.status(503).json({ error: 'Não foi possível preparar a confirmação no Upstash Redis. Tente novamente.' });
+    if (error instanceof AiProviderError) {
+      await d1.batch([
+        { sql: 'INSERT INTO conversations(role, content, thread_id, user_id) VALUES (?, ?, ?, ?)', params: ['assistant', error.message, threadId, req.user.id] },
+        { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] },
+        { sql: "UPDATE ai_call_logs SET final_response_delivered=0 WHERE correlation_id=? AND provider='groq'", params: [correlationId] }
+      ]);
+      return res.status(502).json({
+        error: `${error.message} Código: ${error.errorType}.`,
+        errorType: error.errorType,
+        requestId: error.requestId
+      });
     }
+
+    const errorType = error instanceof RedisStateError
+      ? 'tool_execution'
+      : error instanceof AiResponseError
+        ? error.errorType
+        : 'internal_error';
+    const userMessage = error instanceof RedisStateError
+      ? 'A IA respondeu, mas não foi possível preparar a confirmação no Upstash Redis.'
+      : error instanceof AiResponseError
+        ? error.message
+        : 'Falha interna no processamento da IA. Consulte o monitoramento administrativo.';
+    const requestId = await recordAiBackendFailure({
+      feature: errorType === 'tool_interpretation' ? 'tool_interpretation' : 'tool_execution',
+      errorType,
+      errorMessage: error.message,
+      model: lastModel,
+      conversationId: threadId,
+      correlationId
+    });
     await d1.batch([
-      { sql: 'INSERT INTO conversations(role, content, thread_id, user_id) VALUES (?, ?, ?, ?)', params: ['assistant', 'Não foi possível processar a solicitação.', threadId, req.user.id] },
-      { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] }
+      { sql: 'INSERT INTO conversations(role, content, thread_id, user_id) VALUES (?, ?, ?, ?)', params: ['assistant', userMessage, threadId, req.user.id] },
+      { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] },
+      { sql: "UPDATE ai_call_logs SET final_response_delivered=0 WHERE correlation_id=? AND provider='groq'", params: [correlationId] }
     ]);
-    res.status(502).json({ error: 'Não foi possível comunicar com o serviço de IA.' });
+    return res.status(error instanceof RedisStateError ? 503 : 500).json({
+      error: `${userMessage} Código: ${errorType}.`,
+      errorType,
+      requestId
+    });
   }
 });
 
@@ -1186,6 +1486,205 @@ app.post('/api/ai/cancel/:id', authRequired, async (req, res) => {
   res.json({ ok: true });
 });
 
+app.get('/api/admin/ai/monitoring', authRequired, adminRequired, async (req, res) => {
+  await ensureAiMonitoringSchema();
+  const configuredModels = getModelChain(process.env.GROQ_MODEL || 'llama-3.3-70b-versatile');
+  const transcriptionModel = process.env.GROQ_TRANSCRIPTION_MODEL || 'whisper-large-v3-turbo';
+  const modelStatements = [...configuredModels, transcriptionModel].map(model => ({
+    sql: `SELECT model, response_model, status, error_type, created_at
+      FROM ai_call_logs WHERE provider='groq' AND model=? AND created_at >= datetime('now', '-90 days')
+      ORDER BY created_at DESC, attempt DESC LIMIT 1`,
+    params: [model]
+  }));
+  const [statsResult, logsResult, ...modelResults] = await d1.batch([
+    {
+      sql: `SELECT
+        SUM(CASE WHEN provider='groq' THEN 1 ELSE 0 END) AS total_calls,
+        SUM(CASE WHEN provider='groq' AND status='success' THEN 1 ELSE 0 END) AS successful_calls,
+        SUM(CASE WHEN provider='groq' AND status='error' THEN 1 ELSE 0 END) AS failed_calls,
+        SUM(CASE WHEN provider='groq' AND final_response_delivered=0 THEN 1 ELSE 0 END) AS undelivered_count,
+        COALESCE(ROUND(100.0 * SUM(CASE WHEN provider='groq' AND status='success' THEN 1 ELSE 0 END) /
+          NULLIF(SUM(CASE WHEN provider='groq' THEN 1 ELSE 0 END), 0), 1), 0) AS success_rate,
+        COALESCE(SUM(CASE WHEN provider='groq' THEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) ELSE 0 END), 0) AS total_tokens,
+        COALESCE(ROUND(AVG(CASE WHEN provider='groq' THEN duration_ms END)), 0) AS average_duration_ms,
+        SUM(CASE WHEN provider='groq' AND fallback_used=1 THEN 1 ELSE 0 END) AS fallback_count,
+        SUM(CASE WHEN provider='groq' AND feature='audio_transcription' THEN 1 ELSE 0 END) AS transcription_count,
+        SUM(CASE WHEN provider='groq' AND feature='audio_transcription' AND status='error' THEN 1 ELSE 0 END) AS transcription_errors,
+        COALESCE(ROUND(AVG(CASE WHEN provider='groq' AND feature='audio_transcription' THEN duration_ms END)), 0) AS transcription_average_duration_ms,
+        SUM(CASE WHEN provider='groq' AND feature='audio_translation' AND status='error' THEN 1 ELSE 0 END) AS translation_errors,
+        SUM(CASE WHEN provider='luxus-backend' AND status='error' THEN 1 ELSE 0 END) AS internal_error_count,
+        (SELECT created_at FROM ai_call_logs WHERE provider='groq' AND status='success'
+          AND created_at >= datetime('now', '-90 days') ORDER BY created_at DESC, attempt DESC LIMIT 1) AS last_success_at,
+        (SELECT created_at FROM ai_call_logs WHERE status='error'
+          AND created_at >= datetime('now', '-90 days') ORDER BY created_at DESC, attempt DESC LIMIT 1) AS last_failure_at,
+        (SELECT error_type FROM ai_call_logs WHERE provider='luxus-backend' AND status='error'
+          AND feature IN ('chat', 'tool_execution', 'tool_interpretation') AND created_at >= datetime('now', '-90 days')
+          ORDER BY created_at DESC LIMIT 1) AS last_backend_error_type,
+        (SELECT created_at FROM ai_call_logs WHERE provider='luxus-backend' AND status='error'
+          AND feature IN ('chat', 'tool_execution', 'tool_interpretation') AND created_at >= datetime('now', '-90 days')
+          ORDER BY created_at DESC LIMIT 1) AS last_backend_error_at
+      FROM ai_call_logs WHERE created_at >= datetime('now', '-90 days')`
+    },
+    {
+      sql: `SELECT operation_id, correlation_id, provider, model, response_model, feature, status, final_response_delivered, fallback_triggered,
+          fallback_model, fallback_used, error_type, error_message, attempt, created_at
+        FROM ai_call_logs
+        WHERE provider='groq' AND created_at >= datetime('now', '-90 days')
+        ORDER BY created_at DESC, attempt DESC LIMIT 300`
+    },
+    ...modelStatements
+  ]);
+  const stats = statsResult.results?.[0] || {};
+  const rows = logsResult.results || [];
+  const operations = new Map();
+  for (const row of rows) {
+    if (row.feature === 'chat') {
+      if (!operations.has(row.operation_id)) operations.set(row.operation_id, []);
+      operations.get(row.operation_id).push(row);
+    }
+  }
+  const latestOperation = operations.values().next().value || [];
+  const latestOperationSucceeded = latestOperation.some(row => row.status === 'success');
+  const latestOperationHadFailure = latestOperation.some(row => row.status === 'error');
+  const backendFailureIsLatest = Boolean(stats.last_backend_error_at
+    && (!latestOperation[0]?.created_at || stats.last_backend_error_at > latestOperation[0].created_at));
+  const finalResponseDelivered = latestOperation.find(row => row.final_response_delivered !== null && row.final_response_delivered !== undefined)?.final_response_delivered;
+  const status = !latestOperation.length
+    ? backendFailureIsLatest
+      ? stats.last_backend_error_type === 'missing_api_key' || stats.last_backend_error_type === 'd1_unavailable' ? 'unavailable' : 'degraded'
+      : 'unknown'
+    : !latestOperationSucceeded
+      ? 'unavailable'
+      : finalResponseDelivered === 0
+        ? 'degraded'
+        : latestOperationHadFailure
+          ? 'degraded'
+          : backendFailureIsLatest
+            ? stats.last_backend_error_type === 'missing_api_key' || stats.last_backend_error_type === 'd1_unavailable' ? 'unavailable' : 'degraded'
+            : 'healthy';
+  const latestFailure = latestOperation.find(row => row.status === 'error');
+  const lastSuccessfulInOperation = latestOperation.find(row => row.status === 'success');
+  const modelHealth = configuredModels.map((model, index) => {
+    const lastCall = modelResults[index]?.results?.[0];
+    return {
+      model,
+      role: index === 0 ? 'principal' : 'fallback',
+      status: !lastCall ? 'not_called' : lastCall.status === 'success' ? 'success' : 'error',
+      lastCallAt: lastCall?.created_at || null,
+      lastErrorType: lastCall?.error_type || null
+    };
+  });
+  const transcriptionHealth = modelResults[configuredModels.length]?.results?.[0];
+  modelHealth.push({
+    model: transcriptionModel,
+    role: 'transcription',
+    status: !transcriptionHealth ? 'not_called' : transcriptionHealth.status === 'success' ? 'success' : 'error',
+    lastCallAt: transcriptionHealth?.created_at || null,
+    lastErrorType: transcriptionHealth?.error_type || null
+  });
+  const alert = status === 'unavailable'
+    ? {
+        type: 'unavailable',
+        message: backendFailureIsLatest && stats.last_backend_error_type
+          ? `Falha interna mais recente: ${stats.last_backend_error_type}.`
+          : latestFailure
+          ? `Todas as tentativas terminaram sem resposta. Último erro: ${latestFailure.error_type || 'falha interna'}.`
+          : 'Ainda não há uma chamada bem-sucedida registrada.'
+      }
+    : status === 'degraded'
+      ? {
+          type: finalResponseDelivered === 0 || backendFailureIsLatest ? 'backend_error' : 'fallback',
+          message: finalResponseDelivered === 0
+            ? 'O provedor respondeu, mas ocorreu uma falha no backend antes da entrega da resposta final.'
+            : backendFailureIsLatest && stats.last_backend_error_type
+              ? `Falha interna mais recente: ${stats.last_backend_error_type}.`
+              : `A chamada mais recente precisou de fallback e foi respondida por ${lastSuccessfulInOperation?.response_model || lastSuccessfulInOperation?.model}.`
+        }
+      : status === 'healthy' && stats.last_failure_at && stats.last_success_at > stats.last_failure_at
+        ? { type: 'recovered', message: `A IA voltou a responder em ${stats.last_success_at}.` }
+        : null;
+
+  res.json({
+    summary: {
+      status,
+      totalCalls: Number(stats.total_calls || 0),
+      successfulCalls: Number(stats.successful_calls || 0),
+      failedCalls: Number(stats.failed_calls || 0),
+      undeliveredResponses: Number(stats.undelivered_count || 0),
+      successRate: Number(stats.success_rate || 0),
+      totalTokens: Number(stats.total_tokens || 0),
+      averageDurationMs: Number(stats.average_duration_ms || 0),
+      fallbackCount: Number(stats.fallback_count || 0),
+      lastSuccessfulCall: stats.last_success_at || null,
+      lastFailure: stats.last_failure_at || null,
+      transcriptionCount: Number(stats.transcription_count || 0),
+      transcriptionErrors: Number(stats.transcription_errors || 0),
+      transcriptionAverageDurationMs: Number(stats.transcription_average_duration_ms || 0),
+      transcriptionModel,
+      translationErrors: Number(stats.translation_errors || 0),
+      internalErrors: Number(stats.internal_error_count || 0),
+      alert
+    },
+    models: modelHealth
+  });
+});
+
+app.get('/api/admin/ai/logs', authRequired, adminRequired, async (req, res) => {
+  await ensureAiMonitoringSchema();
+  const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
+  const offset = Math.max(0, Number.parseInt(req.query.offset, 10) || 0);
+  const filters = [];
+  const params = [];
+  const allowedStatuses = new Set(['success', 'error']);
+  const allowedProviders = new Set(['groq', 'luxus-backend']);
+
+  if (req.query.model) {
+    filters.push('model=?');
+    params.push(String(req.query.model).slice(0, 200));
+  }
+  if (allowedStatuses.has(req.query.status)) {
+    filters.push('status=?');
+    params.push(req.query.status);
+  }
+  if (req.query.errorType) {
+    filters.push('error_type=?');
+    params.push(String(req.query.errorType).slice(0, 100));
+  }
+  if (allowedProviders.has(req.query.provider)) {
+    filters.push('provider=?');
+    params.push(req.query.provider);
+  }
+  if (req.query.feature) {
+    filters.push('feature=?');
+    params.push(String(req.query.feature).slice(0, 80));
+  }
+  if (typeof req.query.from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.from)) {
+    filters.push('created_at>=?');
+    params.push(`${req.query.from} 00:00:00`);
+  }
+  if (typeof req.query.to === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.to)) {
+    filters.push('created_at<=?');
+    params.push(`${req.query.to} 23:59:59.999`);
+  }
+  const [countResult, logsResult] = await d1.batch([
+    { sql: `SELECT COUNT(*) AS total FROM ai_call_logs WHERE created_at >= datetime('now', '-90 days')${filters.length ? ` AND ${filters.join(' AND ')}` : ''}`, params },
+    {
+      sql: `SELECT id, operation_id, correlation_id, request_id, provider_request_id, provider, model, response_model,
+          feature, status, final_response_delivered, http_status, duration_ms, input_tokens, output_tokens, total_tokens, fallback_triggered,
+          fallback_used,
+          fallback_model, error_type, error_message, conversation_id, attempt, created_at
+        FROM ai_call_logs WHERE created_at >= datetime('now', '-90 days')${filters.length ? ` AND ${filters.join(' AND ')}` : ''} ORDER BY created_at DESC, attempt DESC LIMIT ? OFFSET ?`,
+      params: [...params, limit, offset]
+    }
+  ]);
+  res.json({
+    total: Number(countResult.results?.[0]?.total || 0),
+    limit,
+    offset,
+    logs: logsResult.results || []
+  });
+});
+
 app.get('/api/ai/status', authRequired, (req, res) => {
   res.json({ configured: Boolean(process.env.GROQ_API_KEY) });
 });
@@ -1212,18 +1711,43 @@ app.use((req, res) => res.status(404).json({ error: 'Rota não encontrada.' }));
 
 const port = Number(process.env.PORT || 3000);
 
-app.use((error, req, res, next) => {
+app.use(async (error, req, res, next) => {
   if (res.headersSent) return next(error);
   const status = error instanceof D1Error || error instanceof RedisStateError ? 503 : 500;
-  const message = error instanceof D1Error
-    ? 'Armazenamento Cloudflare D1 indisponível. Tente novamente quando a conexão for restaurada.'
+  const isAiRoute = req.path.startsWith('/api/ai/') || req.path.startsWith('/api/admin/ai/');
+  const errorType = error instanceof D1Error
+    ? 'd1_unavailable'
     : error instanceof RedisStateError
-      ? 'Armazenamento temporário Upstash Redis indisponível. Tente novamente quando a conexão for restaurada.'
-      : 'Não foi possível concluir esta solicitação.';
-  res.status(status).json({ error: message });
+      ? 'tool_execution'
+      : 'internal_error';
+  let requestId = error.requestId || null;
+  if (isAiRoute) {
+    try {
+      requestId = await recordAiBackendFailure({
+        feature: req.path.includes('/transcribe') ? 'audio_transcription' : 'chat',
+        errorType,
+        errorMessage: error.message,
+        model: req.path.includes('/transcribe')
+          ? process.env.GROQ_TRANSCRIPTION_MODEL || 'whisper-large-v3-turbo'
+          : process.env.GROQ_MODEL || 'llama-3.3-70b-versatile'
+      });
+    } catch (logError) {
+      if (!(logError instanceof D1Error)) return next(logError);
+      console.error('AI monitor could not persist an error record:', sanitizeProviderMessage(logError.message));
+    }
+  }
+  const message = error instanceof D1Error
+    ? 'Cloudflare D1 está indisponível; não foi possível persistir a conversa ou o log.'
+    : error instanceof RedisStateError
+      ? 'Upstash Redis está indisponível; a ferramenta não pôde preparar a confirmação.'
+      : isAiRoute
+        ? 'Falha interna no processamento da IA. Consulte o monitoramento administrativo.'
+        : 'Não foi possível concluir esta solicitação.';
+  res.status(status).json({ error: message, ...(isAiRoute ? { errorType, requestId } : {}) });
 });
 
 async function start({ listenPort = port } = {}) {
+  await ensureAiMonitoringSchema();
   await d1.batch([
     'SELECT id, name, email, password_hash, is_admin, created_at FROM users LIMIT 0',
     'SELECT token, user_id, expires_at FROM sessions LIMIT 0',
@@ -1232,7 +1756,8 @@ async function start({ listenPort = port } = {}) {
     'SELECT id, product_id, name, category, value, quantity, unit, subtotal, created_at FROM costs LIMIT 0',
     'SELECT id, product_id, operation, origin, previous_values, new_values, result, created_at FROM activity LIMIT 0',
     'SELECT id, user_id, title, created_at, updated_at FROM ai_threads LIMIT 0',
-    'SELECT id, role, content, created_at, thread_id, user_id, input_type, original_transcript, translation FROM conversations LIMIT 0'
+    'SELECT id, role, content, created_at, thread_id, user_id, input_type, original_transcript, translation FROM conversations LIMIT 0',
+    'SELECT id, operation_id, request_id, provider, model, response_model, status, final_response_delivered, duration_ms, total_tokens, created_at FROM ai_call_logs LIMIT 0'
   ].map(sql => ({ sql })));
   return app.listen(listenPort, '0.0.0.0', () => {
     console.log(`Lucro disponível em http://0.0.0.0:${listenPort}`);
