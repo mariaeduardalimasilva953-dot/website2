@@ -111,7 +111,7 @@ test('AI monitoring endpoints require an authenticated administrator and expose 
     const results = statements.map(statement => ({
       success: true,
       results: statement.sql.includes('AS total_calls')
-        ? [currentStats]
+        ? forceIncompleteMonitoring ? [] : [currentStats]
         : statement.sql.includes('SELECT operation_id, correlation_id, provider, model')
           ? currentLogs
           : providerResponse(statement.sql, statement.params || [])
@@ -119,6 +119,7 @@ test('AI monitoring endpoints require an authenticated administrator and expose 
     return new Response(JSON.stringify({ success: true, result: results }), { status: 200 });
   };
 
+  let forceIncompleteMonitoring = false;
   try {
     const unauthenticated = await fetch(`${url}/api/admin/ai/logs`);
     assert.equal(unauthenticated.status, 401);
@@ -165,6 +166,14 @@ test('AI monitoring endpoints require an authenticated administrator and expose 
     assert.equal(logs.logs[0].error_type, 'rate_limit');
     assert.equal(logs.logs[0].fallback_model, fallbackModel);
     assert.equal(logs.logs[0].final_response_delivered, 1);
+
+    forceIncompleteMonitoring = true;
+    const invalidShapeResponse = await fetch(`${url}/api/admin/ai/monitoring`, {
+      headers: { Cookie: 'lucro_session=admin-session' }
+    });
+    const invalidShape = await invalidShapeResponse.json();
+    assert.equal(invalidShapeResponse.status, 500);
+    assert.match(invalidShape.error, /D1 returned an incomplete result for AI monitoring/i);
   } finally {
     d1.fetchImpl = originalFetch;
     await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

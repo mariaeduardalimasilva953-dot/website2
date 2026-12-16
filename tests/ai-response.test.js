@@ -19,3 +19,9 @@ test('remove blocos técnicos de código', () => {
   const result = naturalResponse('```json\n{"ok":true}\n```');
   assert.doesNotMatch(result, /\bjson\b|[{}\"]/);
 });
+
+test('does not expose tool names or arguments returned as ordinary assistant text', () => {
+  const result = naturalResponse('Tool call: delete_product({"product_id":45})');
+  assert.doesNotMatch(result, /delete_product|product_id|arguments|\{|\}/i);
+  assert.match(result, /Nenhuma alteração foi confirmada ou executada/);
+});

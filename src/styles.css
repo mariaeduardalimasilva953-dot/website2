@@ -382,6 +382,23 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 .ai-monitor-status.unavailable { border-color: #f0cdd1; background: var(--danger-soft); }
 .ai-monitor-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .ai-monitor-note { margin: -4px 0 12px; color: var(--ink-faint); font-size: 10px; }
+.ai-monitor-visuals { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+.ai-monitor-chart { min-width: 0; }
+.ai-monitor-chart-legend { display: flex; gap: 14px; margin: 0 0 10px; color: var(--ink-faint); font-size: 10px; }
+.ai-monitor-chart-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.ai-monitor-chart-legend i { width: 8px; height: 8px; border-radius: 2px; }
+.ai-monitor-chart-legend .input, .ai-monitor-stacked-bar .input { background: #6179cf; }
+.ai-monitor-chart-legend .output, .ai-monitor-stacked-bar .output { background: #36a889; }
+.ai-monitor-daily-chart, .ai-monitor-error-chart { display: grid; gap: 9px; }
+.ai-monitor-daily-row, .ai-monitor-error-row { display: grid; grid-template-columns: 42px minmax(0, 1fr) 48px; align-items: center; gap: 9px; color: var(--ink-soft); font-size: 10px; }
+.ai-monitor-daily-row time { color: var(--ink-faint); }
+.ai-monitor-stacked-bar, .ai-monitor-error-row > div { display: flex; min-width: 0; height: 9px; overflow: hidden; border-radius: 8px; background: #f0f1f3; }
+.ai-monitor-stacked-bar i, .ai-monitor-error-row i { min-width: 0; height: 100%; }
+.ai-monitor-error-row { grid-template-columns: minmax(70px, 1fr) minmax(50px, 1.5fr) 32px; }
+.ai-monitor-error-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: capitalize; }
+.ai-monitor-error-row i { display: block; border-radius: inherit; background: #d66b71; }
+.ai-monitor-empty-state { display: grid; justify-items: center; gap: 9px; margin: 14px 0; padding: 28px 18px; border: 1px dashed var(--line-strong); border-radius: var(--radius-md); color: var(--ink-soft); text-align: center; }
+.ai-monitor-empty-state p { margin: 0; color: var(--ink-faint); font-size: 11px; }
 .ai-monitor-models, .ai-monitor-log-panel { margin-bottom: 12px; }
 .ai-monitor-models .panel-head > small, .ai-monitor-log-panel .panel-head > small { color: var(--ink-faint); font-size: 10px; }
 .ai-monitor-model-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
@@ -412,12 +429,16 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 .ai-monitor-details dt { margin-bottom: 5px; color: var(--ink-faint); font-size: 9px; font-weight: 800; text-transform: uppercase; }
 .ai-monitor-details dd { margin: 0; overflow-wrap: anywhere; color: var(--ink-soft); font-size: 10px; }
 .ai-monitor-details .ai-monitor-error-detail { grid-column: 1 / -1; border-color: #f0cdd1; background: var(--danger-soft); }
-.ai-monitor-error { margin-bottom: 12px; padding: 12px 14px; border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 11px; }
+.ai-monitor-error { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; padding: 12px 14px; border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 11px; }
+.ai-monitor-error p { margin: 5px 0; }
+.ai-monitor-error small { color: var(--ink-faint); }
+.ai-monitor-error button { flex: 0 0 auto; }
 
 @media (max-width: 1100px) {
   .metrics { grid-template-columns: repeat(2, 1fr); }
   .ai-monitor-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ai-monitor-model-grid { grid-template-columns: 1fr; }
+  .ai-monitor-visuals { grid-template-columns: 1fr; }
   .dashboard-grid { grid-template-columns: 1fr; }
   .dashboard-grid.lower { grid-template-columns: 1fr; }
   .product-table { overflow-x: auto; }
@@ -490,6 +511,7 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
   .ai-monitor-status small { white-space: normal; }
   .ai-monitor-last-events { align-items: start; white-space: normal; }
   .ai-monitor-details dl { grid-template-columns: 1fr; }
+  .ai-monitor-error { align-items: flex-start; flex-direction: column; }
   .filter-actions { justify-content: stretch; }
   .filter-actions button { flex: 1; }
   .report-tabs { overflow-x: auto; }

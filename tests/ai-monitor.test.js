@@ -172,3 +172,25 @@ test('sanitizes credentials and removes duplicate fallback models', () => {
   assert.doesNotMatch(sanitizeProviderMessage('Bearer abc gsk_secret authorization: token'), /abc|gsk_secret|token$/);
   assert.deepEqual(getModelChain('qwen', ['qwen', 'openai/gpt-oss-20b', 'openai/gpt-oss-20b']), ['qwen', 'openai/gpt-oss-20b']);
 });
+
+test('monitoring persistence failures do not replace provider success or stop fallback', async () => {
+  const monitoringErrors = [];
+  const result = await requestGroqWithFallback({
+    endpoint: 'https://provider.invalid/chat',
+    apiKey: 'not-logged',
+    primaryModel: 'qwen/qwen3.8-27b',
+    fallbackModels: ['openai/gpt-oss-20b'],
+    feature: 'chat',
+    buildRequest: model => requestOptions({ model }),
+    fetchImpl: async (_url, options) => JSON.parse(options.body).model === 'qwen/qwen3.8-27b'
+      ? jsonResponse(429, { error: { message: 'rate limit' } })
+      : success(),
+    recordAttempt: async () => { throw new Error('D1 unavailable'); },
+    onMonitoringError: async (error, record) => monitoringErrors.push({ error, record })
+  });
+
+  assert.equal(result.model, 'openai/gpt-oss-20b');
+  assert.equal(result.attempts.length, 2);
+  assert.equal(monitoringErrors.length, 2);
+  assert.equal(monitoringErrors[0].record.errorType, 'rate_limit');
+});

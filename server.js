@@ -43,8 +43,7 @@ const pendingState = createRedisStateStore({
   token: process.env.UPSTASH_REDIS_REST_TOKEN
 });
 
-const aiMonitoringSchemaStatements = [
-  `CREATE TABLE IF NOT EXISTS ai_call_logs (
+const aiMonitoringTableSql = `CREATE TABLE IF NOT EXISTS ai_call_logs (
     id TEXT PRIMARY KEY,
     operation_id TEXT NOT NULL,
     correlation_id TEXT,
@@ -69,7 +68,34 @@ const aiMonitoringSchemaStatements = [
     conversation_id TEXT,
     attempt INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
-  )`,
+  )`;
+const aiMonitoringColumnDefinitions = {
+  id: 'TEXT',
+  operation_id: "TEXT NOT NULL DEFAULT ''",
+  correlation_id: 'TEXT',
+  request_id: "TEXT NOT NULL DEFAULT ''",
+  provider_request_id: 'TEXT',
+  provider: "TEXT NOT NULL DEFAULT 'groq'",
+  model: "TEXT NOT NULL DEFAULT 'unknown'",
+  response_model: 'TEXT',
+  feature: "TEXT NOT NULL DEFAULT 'chat'",
+  status: "TEXT NOT NULL DEFAULT 'error'",
+  final_response_delivered: 'INTEGER',
+  http_status: 'INTEGER',
+  duration_ms: 'INTEGER NOT NULL DEFAULT 0',
+  input_tokens: 'INTEGER',
+  output_tokens: 'INTEGER',
+  total_tokens: 'INTEGER',
+  fallback_triggered: 'INTEGER NOT NULL DEFAULT 0',
+  fallback_used: 'INTEGER NOT NULL DEFAULT 0',
+  fallback_model: 'TEXT',
+  error_type: 'TEXT',
+  error_message: 'TEXT',
+  conversation_id: 'TEXT',
+  attempt: 'INTEGER NOT NULL DEFAULT 1',
+  created_at: "TEXT NOT NULL DEFAULT ''"
+};
+const aiMonitoringIndexes = [
   'CREATE INDEX IF NOT EXISTS idx_ai_call_logs_created_at ON ai_call_logs(created_at)',
   'CREATE INDEX IF NOT EXISTS idx_ai_call_logs_model_status ON ai_call_logs(model, status)',
   'CREATE INDEX IF NOT EXISTS idx_ai_call_logs_feature ON ai_call_logs(feature)',
@@ -80,7 +106,22 @@ let aiMonitoringSchemaPromise;
 
 async function ensureAiMonitoringSchema() {
   if (!aiMonitoringSchemaPromise) {
-    aiMonitoringSchemaPromise = d1.batch(aiMonitoringSchemaStatements.map(sql => ({ sql }))).catch(error => {
+    aiMonitoringSchemaPromise = (async () => {
+      await d1.batch([{ sql: aiMonitoringTableSql }], { timeoutMs: 2500 });
+      const columns = await d1.all('PRAGMA table_info(ai_call_logs)');
+      const existing = new Set(columns.map(column => column.name));
+      const missingColumns = Object.entries(aiMonitoringColumnDefinitions).filter(([name]) => !existing.has(name));
+      const additions = missingColumns.map(([name, definition]) => ({ sql: `ALTER TABLE ai_call_logs ADD COLUMN ${name} ${definition}` }));
+      if (additions.length) {
+        try {
+          await d1.batch(additions, { timeoutMs: 2500 });
+        } catch (error) {
+          const currentColumns = new Set((await d1.all('PRAGMA table_info(ai_call_logs)')).map(column => column.name));
+          if (missingColumns.some(([name]) => !currentColumns.has(name))) throw error;
+        }
+      }
+      await d1.batch(aiMonitoringIndexes.map(sql => ({ sql })), { timeoutMs: 2500 });
+    })().catch(error => {
       aiMonitoringSchemaPromise = null;
       throw error;
     });
@@ -113,42 +154,55 @@ async function recordAiAttempt(record) {
       ]
     },
     { sql: "DELETE FROM ai_call_logs WHERE created_at < datetime('now', '-90 days')" }
-  ]);
+  ], { timeoutMs: 2500 });
 }
 
 async function recordAiBackendFailure({ feature, errorType, errorMessage, model, conversationId, correlationId, durationMs = 0 }) {
   const operationId = crypto.randomUUID();
   const requestId = crypto.randomUUID();
-  await recordAiAttempt({
-    operationId,
-    correlationId,
-    requestId,
-    providerRequestId: null,
-    provider: 'luxus-backend',
-    model: model || 'not_applicable',
-    responseModel: null,
-    feature,
-    status: 'error',
-    finalResponseDelivered: false,
-    httpStatus: null,
-    durationMs,
-    inputTokens: null,
-    outputTokens: null,
-    totalTokens: null,
-    fallbackTriggered: false,
-    fallbackUsed: false,
-    fallbackModel: null,
-    errorType,
-    errorMessage,
-    conversationId,
-    attempt: 1,
-    createdAt: new Date().toISOString()
-  });
+  try {
+    await recordAiAttempt({
+      operationId,
+      correlationId,
+      requestId,
+      providerRequestId: null,
+      provider: 'luxus-backend',
+      model: model || 'not_applicable',
+      responseModel: null,
+      feature,
+      status: 'error',
+      finalResponseDelivered: false,
+      httpStatus: null,
+      durationMs,
+      inputTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+      fallbackTriggered: false,
+      fallbackUsed: false,
+      fallbackModel: null,
+      errorType,
+      errorMessage,
+      conversationId,
+      attempt: 1,
+      createdAt: new Date().toISOString()
+    });
+  } catch (error) {
+    reportAiMonitoringFailure(error, { requestId, feature, model, errorType });
+  }
   return requestId;
 }
 
+function reportAiMonitoringFailure(error, record) {
+  console.error('AI monitor persistence failed:', JSON.stringify({
+    requestId: record.requestId || null,
+    feature: record.feature || null,
+    model: record.model || null,
+    errorType: record.errorType || null,
+    reason: sanitizeProviderMessage(error?.message || error?.name || 'Unknown monitoring error')
+  }));
+}
+
 async function trackedGroqRequest({ endpoint = 'https://api.groq.com/openai/v1/chat/completions', feature, primaryModel, fallbackModels, conversationId, correlationId, timeoutMs, buildRequest, validateResponse }) {
-  await ensureAiMonitoringSchema();
   return requestGroqWithFallback({
     endpoint,
     apiKey: process.env.GROQ_API_KEY,
@@ -161,23 +215,23 @@ async function trackedGroqRequest({ endpoint = 'https://api.groq.com/openai/v1/c
     buildRequest,
     validateResponse,
     recordAttempt: async record => {
-      try {
-        await recordAiAttempt({ ...record, correlationId });
-      } catch (error) {
-        if (error instanceof D1Error) error.requestId = record.requestId;
-        throw error;
-      }
-    }
+      await recordAiAttempt({ ...record, correlationId });
+    },
+    onMonitoringError: reportAiMonitoringFailure
   });
 }
 
 async function markAiResponseDelivered(correlationId, delivered) {
   if (!correlationId) return;
-  await ensureAiMonitoringSchema();
-  await d1.batch([{
-    sql: "UPDATE ai_call_logs SET final_response_delivered=? WHERE correlation_id=? AND provider='groq'",
-    params: [delivered ? 1 : 0, correlationId]
-  }]);
+  try {
+    await ensureAiMonitoringSchema();
+    await d1.batch([{
+      sql: "UPDATE ai_call_logs SET final_response_delivered=? WHERE correlation_id=? AND provider='groq'",
+      params: [delivered ? 1 : 0, correlationId]
+    }], { timeoutMs: 2500 });
+  } catch (error) {
+    reportAiMonitoringFailure(error, { correlationId, feature: 'chat', errorType: 'delivery_update_failed' });
+  }
 }
 
 function validateChatCompletion(data) {
@@ -192,7 +246,8 @@ function validateChatCompletion(data) {
     throw new AiResponseError('empty_response', 'The provider returned an empty chat message.', 200);
   }
   for (const call of message.tool_calls || []) {
-    if (call?.type !== 'function' || typeof call.function?.name !== 'string' || typeof call.function?.arguments !== 'string') {
+    if (call?.type !== 'function' || typeof call.id !== 'string' || !call.id
+      || typeof call.function?.name !== 'string' || typeof call.function?.arguments !== 'string') {
       throw new AiResponseError('tool_interpretation', 'A resposta da IA contém uma chamada de ferramenta inválida.', 200);
     }
     if (!aiTools.some(tool => tool.function.name === call.function.name)) {
@@ -201,6 +256,7 @@ function validateChatCompletion(data) {
     try {
       const args = JSON.parse(call.function.arguments || '{}');
       if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be an object.');
+      validateToolArguments(call.function.name, args);
     } catch {
       throw new AiResponseError('tool_interpretation', 'A IA retornou argumentos inválidos para uma ferramenta.', 200);
     }
@@ -882,30 +938,126 @@ app.get('/api/activity', authRequired, async (req, res) => {
 const aiTools = [
   { type: 'function', function: { name: 'list_products', description: 'Lista os produtos cadastrados.', parameters: { type: 'object', properties: {} } } },
   { type: 'function', function: { name: 'get_product_details', description: 'Obtém detalhes financeiros de um produto.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' } } } } },
-  { type: 'function', function: { name: 'calculate_profit', description: 'Calcula lucro para uma quantidade.', parameters: { type: 'object', required: ['product_id'], properties: { product_id: { type: 'integer' }, quantity: { type: 'number' } } } } },
+  { type: 'function', function: { name: 'calculate_profit', description: 'Calcula lucro para uma quantidade.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' }, quantity: { type: 'number' } } } } },
   { type: 'function', function: { name: 'compare_products', description: 'Compara os produtos por custo e margem.', parameters: { type: 'object', properties: { product_ids: { type: 'array', items: { type: 'integer' } } } } } },
   { type: 'function', function: { name: 'get_dashboard_data', description: 'Obtém indicadores do painel.', parameters: { type: 'object', properties: {} } } },
-  { type: 'function', function: { name: 'update_product', description: 'Atualiza nome, descrição, categoria, quantidade, preço ou margem de um produto após mostrar a prévia e receber confirmação.', parameters: { type: 'object', required: ['product_id', 'changes'], properties: { product_id: { type: 'integer' }, changes: { type: 'object' } } } } },
-  { type: 'function', function: { name: 'delete_product', description: 'Exclui logicamente um produto, exigindo confirmação.', parameters: { type: 'object', required: ['product_id'], properties: { product_id: { type: 'integer' } } } } },
+  { type: 'function', function: { name: 'update_product', description: 'Prepara a alteração de um produto identificado por product_id ou nome. Só executa após confirmação explícita na interface.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' }, changes: { type: 'object' } } } } },
+  { type: 'function', function: { name: 'delete_product', description: 'Prepara a exclusão de um produto identificado por product_id ou nome. Só executa após confirmação explícita na interface.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' } } } } },
   { type: 'function', function: { name: 'create_product', description: 'Cria um produto, exigindo confirmação.', parameters: { type: 'object', required: ['name'], properties: { name: { type: 'string' }, description: { type: 'string' }, quantity: { type: 'number' }, desired_margin: { type: 'number' }, manual_price: { type: 'number' }, costs: { type: 'array' }, category: { type: 'string' }, unit: { type: 'string' } } } } }
 ];
 
+function validateToolArguments(name, args) {
+  const allowed = {
+    list_products: [],
+    get_product_details: ['product_id', 'name'],
+    calculate_profit: ['product_id', 'name', 'quantity'],
+    compare_products: ['product_ids'],
+    get_dashboard_data: [],
+    update_product: ['product_id', 'name', 'changes'],
+    delete_product: ['product_id', 'name'],
+    create_product: ['name', 'description', 'quantity', 'desired_margin', 'manual_price', 'costs', 'category', 'unit']
+  }[name];
+  if (!allowed || Object.keys(args).some(key => !allowed.includes(key))) {
+    throw new AiResponseError('tool_interpretation', 'A resposta da IA contém argumentos incompatíveis com a ferramenta.', 200);
+  }
+  if (args.product_id !== undefined && (!Number.isInteger(args.product_id) || args.product_id <= 0)) {
+    throw new AiResponseError('tool_interpretation', 'O identificador do produto é inválido.', 200);
+  }
+  if (args.name !== undefined && (typeof args.name !== 'string' || !args.name.trim())) {
+    throw new AiResponseError('tool_interpretation', 'O nome do produto é inválido.', 200);
+  }
+  const hasProductReference = (Number.isInteger(args.product_id) && args.product_id > 0)
+    || (typeof args.name === 'string' && Boolean(args.name.trim()));
+  if (['get_product_details', 'calculate_profit', 'update_product', 'delete_product'].includes(name) && !hasProductReference) {
+    throw new AiResponseError('tool_interpretation', 'A ferramenta exige um identificador ou nome de produto válido.', 200);
+  }
+  if (name === 'calculate_profit' && args.quantity !== undefined && (!Number.isFinite(args.quantity) || args.quantity <= 0)) {
+    throw new AiResponseError('tool_interpretation', 'A quantidade para cálculo deve ser maior que zero.', 200);
+  }
+  if (name === 'compare_products' && args.product_ids !== undefined
+    && (!Array.isArray(args.product_ids) || args.product_ids.some(id => !Number.isInteger(id) || id <= 0))) {
+    throw new AiResponseError('tool_interpretation', 'A lista de produtos para comparação é inválida.', 200);
+  }
+  if (name === 'update_product') {
+    const changes = args.changes;
+    const validKeys = new Set(['name', 'description', 'category', 'quantity', 'manual_price', 'desired_margin']);
+    if (!changes || typeof changes !== 'object' || Array.isArray(changes)
+      || !Object.keys(changes).length || Object.keys(changes).some(key => !validKeys.has(key))) {
+      throw new AiResponseError('tool_interpretation', 'As alterações solicitadas não são válidas.', 200);
+    }
+    if (['description', 'category'].some(key => changes[key] !== undefined && changes[key] !== null && typeof changes[key] !== 'string')) {
+      throw new AiResponseError('tool_interpretation', 'A descrição ou categoria informada é inválida.', 200);
+    }
+  }
+  if (name === 'create_product' && (typeof args.name !== 'string' || !args.name.trim())) {
+    throw new AiResponseError('tool_interpretation', 'O nome do novo produto é obrigatório.', 200);
+  }
+  if (name === 'create_product'
+    && ['description', 'category', 'unit'].some(key => args[key] !== undefined && args[key] !== null && typeof args[key] !== 'string')) {
+    throw new AiResponseError('tool_interpretation', 'Os dados de texto do produto são inválidos.', 200);
+  }
+  if (['create_product', 'update_product'].includes(name)) {
+    const values = name === 'create_product' ? args : args.changes;
+    if (values.quantity !== undefined && (!Number.isFinite(values.quantity) || values.quantity <= 0)) {
+      throw new AiResponseError('tool_interpretation', 'A quantidade deve ser maior que zero.', 200);
+    }
+    if (values.desired_margin !== undefined
+      && (!Number.isFinite(values.desired_margin) || values.desired_margin < 0 || values.desired_margin >= 100)) {
+      throw new AiResponseError('tool_interpretation', 'A margem deve estar entre 0% e menos de 100%.', 200);
+    }
+    if (values.manual_price !== undefined && (!Number.isFinite(values.manual_price) || values.manual_price < 0)) {
+      throw new AiResponseError('tool_interpretation', 'O preço deve ser zero ou maior.', 200);
+    }
+    if (values.name !== undefined && (typeof values.name !== 'string' || !values.name.trim())) {
+      throw new AiResponseError('tool_interpretation', 'O nome do produto não pode ficar vazio.', 200);
+    }
+    if (values.costs !== undefined && (name !== 'create_product' || !Array.isArray(values.costs)
+      || values.costs.some(cost => !cost || typeof cost !== 'object'
+        || !Number.isFinite(Number(cost.value ?? 0)) || Number(cost.value ?? 0) < 0
+        || !Number.isFinite(Number(cost.quantity ?? 1)) || Number(cost.quantity ?? 1) <= 0
+        || ['name', 'category', 'unit'].some(key => cost[key] !== undefined && typeof cost[key] !== 'string')))) {
+      throw new AiResponseError('tool_interpretation', 'Os custos informados não são válidos.', 200);
+    }
+  }
+}
+
+async function findProductMatches(args) {
+  const query = 'SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id=p.category_id';
+  if (Number.isInteger(args.product_id)) {
+    return db.prepare(`${query} WHERE p.id=? AND p.deleted=0 LIMIT 2`).all(args.product_id);
+  }
+  if (typeof args.name !== 'string' || !args.name.trim()) return [];
+  const name = args.name.trim().toLocaleLowerCase('pt-BR');
+  const exact = await db.prepare(`${query} WHERE p.deleted=0 AND lower(p.name)=? ORDER BY p.id LIMIT 10`).all(name);
+  if (exact.length) return exact;
+  return db.prepare(`${query} WHERE p.deleted=0 AND lower(p.name) LIKE ? ORDER BY p.name, p.id LIMIT 10`)
+    .all(`%${name}%`);
+}
+
 async function findProduct(args) {
-  if (args.product_id) return db.prepare('SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id=p.category_id WHERE p.id=? AND p.deleted=0').get(args.product_id);
-  if (args.name) return db.prepare(`SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id=p.category_id
-    WHERE p.deleted=0 AND lower(p.name) LIKE ? LIMIT 1`).get(`%${String(args.name).toLowerCase()}%`);
-  return null;
+  const matches = await findProductMatches(args);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+async function resolveProductForTool(args) {
+  const matches = await findProductMatches(args);
+  if (matches.length === 1) return { product: matches[0] };
+  if (matches.length > 1) {
+    return { error: 'ambiguous_product', matches: matches.map(product => product.name) };
+  }
+  return { error: 'product_not_found' };
 }
 
 async function executeReadonlyTool(name, args) {
   if (name === 'list_products') return getProducts();
   if (name === 'get_product_details') {
-    const product = await findProduct(args);
-    return product ? productFinancial(product) : { error: 'Produto não encontrado.' };
+    const resolved = await resolveProductForTool(args);
+    return resolved.product ? productFinancial(resolved.product) : resolved;
   }
   if (name === 'calculate_profit') {
-    const product = await findProduct(args);
-    if (!product) return { error: 'Produto não encontrado.' };
+    const resolved = await resolveProductForTool(args);
+    if (!resolved.product) return resolved;
+    const product = resolved.product;
     const financial = await productFinancial(product);
     const quantity = args.quantity ? Number(args.quantity) : Number(product.quantity);
     return { product: product.name, quantity, unitCost: financial.unitCost, salePrice: financial.salePrice, unitProfit: financial.unitProfit, totalProfit: round(financial.unitProfit * quantity) };
@@ -1160,13 +1312,16 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
   const history = (await db.prepare('SELECT role, content FROM conversations WHERE thread_id=? AND user_id=? ORDER BY id DESC LIMIT 20')
     .all(threadId, req.user.id)).reverse();
   const messages = [
-    { role: 'system', content: 'Você é Luxus, o assistente pessoal de gestão do proprietário desta plataforma. Seja inteligente, confiável, profissional, eficiente e acolhedor. Converse exclusivamente em português do Brasil, em linguagem natural; entenda pedidos comuns sem exigir comandos especiais. Use apenas os dados e resultados das ferramentas fornecidas e consulte as ferramentas para responder sobre dados atuais. Nunca mostre JSON, nomes de ferramentas, argumentos, chamadas internas, IDs técnicos ou mensagens técnicas. Formate respostas em Markdown legível: comece com uma conclusão curta; para análises financeiras, mostre produto, custo unitário, preço atual, lucro por unidade e margem em uma lista organizada, destacando valores; para comparações, use uma tabela enxuta; explique o resultado em uma frase simples. Não invente valores e pergunte claramente quando faltar informação. Quando o usuário pedir uma criação, edição ou exclusão e houver dados suficientes, chame a ferramenta de alteração imediatamente para preparar uma prévia; a ferramenta apenas prepara a solicitação, não executa a alteração. A interface apresentará a prévia com os botões Confirmar e Cancelar, e somente o clique em Confirmar autoriza a operação. Nunca peça que o usuário digite “confirmo” nem aceite uma mensagem de chat como autorização. Não repita uma solicitação de alteração enquanto ela estiver aguardando confirmação.' },
+    {
+      role: 'system',
+      content: 'Você é Luxus, assistente pessoal de gestão do proprietário desta plataforma. Converse exclusivamente em português do Brasil, com linguagem natural, profissional e acolhedora. Consulte ferramentas para informações atuais e use os resultados reais; nunca invente dados ou sucesso. Nunca mostre JSON, nomes de ferramentas, argumentos, chamadas internas, IDs técnicos ou mensagens técnicas. Se uma ferramenta falhar, explique em linguagem natural que não foi possível concluir e não afirme sucesso. Se precisar identificar um produto antes de alterá-lo, use primeiro as ferramentas de consulta e depois solicite a alteração usando o produto identificado. Se houver mais de um produto compatível, pergunte qual deles. Para criar, editar ou excluir, prepare uma prévia usando a ferramenta de alteração; a alteração só será executada pelo botão Confirmar da interface. Nunca considere uma mensagem de chat como confirmação. Após a confirmação, a interface comunica somente uma operação concluída com sucesso real. Não repita uma alteração enquanto aguarda confirmação. Comece as respostas com uma conclusão curta; em análises financeiras, mostre produto, custo unitário, preço atual, lucro por unidade e margem; para comparações, use uma tabela enxuta.'
+    },
     ...history.map(row => ({ role: row.role === 'assistant' ? 'assistant' : 'user', content: row.content }))
   ];
 
   let lastModel = primaryModel;
   try {
-    const initialRequest = await trackedGroqRequest({
+    const requestChat = () => trackedGroqRequest({
       feature: 'chat',
       primaryModel,
       fallbackModels: process.env.GROQ_FALLBACK_MODELS,
@@ -1180,14 +1335,19 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
       }),
       validateResponse: validateChatCompletion
     });
-    const data = initialRequest.data;
-    lastModel = initialRequest.model;
-    const choice = data.choices?.[0];
-    let assistantContent = choice?.message?.content || '';
-    const toolCalls = choice?.message?.tool_calls || [];
     const confirmations = [];
+    let assistantContent = '';
+    const maximumToolRounds = 3;
+    for (let round = 0; round < maximumToolRounds; round += 1) {
+      const request = await requestChat();
+      lastModel = request.model;
+      const choice = request.data.choices[0];
+      const toolCalls = choice.message.tool_calls || [];
+      if (!toolCalls.length) {
+        assistantContent = naturalResponse(choice.message.content);
+        break;
+      }
 
-    if (toolCalls.length) {
       messages.push({
         role: 'assistant',
         content: choice.message.content || null,
@@ -1196,32 +1356,27 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
 
       for (const call of toolCalls) {
         const name = call.function.name;
-        let args;
-        try {
-          args = JSON.parse(call.function.arguments || '{}');
-          if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be an object.');
-        } catch {
-          throw new AiResponseError('tool_interpretation', 'A IA retornou argumentos inválidos para uma ferramenta.', 200);
-        }
-        if (!aiTools.some(tool => tool.function.name === name)) {
-          throw new AiResponseError('tool_interpretation', 'A IA solicitou uma ferramenta desconhecida.', 200);
-        }
+        const args = JSON.parse(call.function.arguments || '{}');
         if (['create_product', 'update_product', 'delete_product'].includes(name)) {
-          const target = name === 'update_product' || name === 'delete_product' ? await findProduct(args) : null;
+          const resolved = name === 'create_product' ? { product: null } : await resolveProductForTool(args);
+          const target = resolved.product;
           if (name !== 'create_product' && !target) {
             messages.push({
               role: 'tool',
               tool_call_id: call.id,
-              content: JSON.stringify({ error: 'Produto não encontrado.' })
+              content: JSON.stringify(resolved)
             });
             continue;
           }
+          const pendingArgs = name === 'create_product'
+            ? structuredClone(args)
+            : { product_id: target.id, ...(name === 'update_product' ? { changes: structuredClone(args.changes) } : {}) };
           const id = crypto.randomUUID();
           await pendingState.save(mutationStateKey(id), {
             userId: req.user.id,
             conversationId: threadId,
             name,
-            args: structuredClone(args),
+            args: pendingArgs,
             expiresAt: Date.now() + 10 * 60 * 1000
           }, 10 * 60);
           const targetData = target ? {
@@ -1258,56 +1413,51 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
         }
       }
 
-      if (!confirmations.length) {
-        const finalRequest = await trackedGroqRequest({
-          feature: 'chat',
-          primaryModel,
-          fallbackModels: process.env.GROQ_FALLBACK_MODELS,
-          conversationId: threadId,
-          correlationId,
-          timeoutMs: process.env.VERCEL === '1' ? 20000 : 30000,
-          buildRequest: model => ({
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ model, messages, temperature: 0.2 })
-          }),
-          validateResponse: validateChatCompletion
-        });
-        const finalData = finalRequest.data;
-        lastModel = finalRequest.model;
-        assistantContent = naturalResponse(finalData.choices?.[0]?.message?.content);
-      } else {
+      if (confirmations.length) {
         assistantContent = confirmations.map(item =>
           item.operation === 'delete_product'
-            ? `Preparei a exclusão do produto ${item.target.name}. Confira o resumo abaixo.`
+            ? `Preparei a exclusão de ${item.target.name}. Confira a prévia e confirme para concluir.`
             : item.operation === 'create_product'
-              ? `Preparei a criação do produto ${item.target.name}. Confira o resumo abaixo.`
-              : `Preparei a atualização do produto ${item.target.name}. Confira o resumo abaixo.`
+              ? `Preparei a criação de ${item.target.name}. Confira a prévia e confirme para concluir.`
+              : `Preparei a atualização de ${item.target.name}. Confira a prévia e confirme para concluir.`
         ).join('\n');
+        break;
+      }
+
+      if (round === maximumToolRounds - 1) {
+        assistantContent = 'Não consegui concluir essa consulta com segurança. Nenhuma alteração foi confirmada ou executada; tente novamente com mais detalhes.';
       }
     }
 
     assistantContent = naturalResponse(assistantContent);
     await d1.batch([
       { sql: 'INSERT INTO conversations(role, content, thread_id, user_id) VALUES (?, ?, ?, ?)', params: ['assistant', assistantContent, threadId, req.user.id] },
-      { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] },
-      { sql: "UPDATE ai_call_logs SET final_response_delivered=1 WHERE correlation_id=? AND provider='groq'", params: [correlationId] }
+      { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] }
     ]);
+    await markAiResponseDelivered(correlationId, true);
     res.json({ reply: assistantContent, confirmations, conversationId: threadId });
   } catch (error) {
     if (error instanceof D1Error) {
+      const requestId = await recordAiBackendFailure({
+        feature: 'tool_execution',
+        errorType: 'd1_unavailable',
+        errorMessage: error.message,
+        model: lastModel,
+        conversationId: threadId,
+        correlationId
+      });
       return res.status(503).json({
         error: 'Não foi possível gravar a conversa ou o log remoto no Cloudflare D1.',
         errorType: 'd1_unavailable',
-        requestId: error.requestId || null
+        requestId
       });
     }
     if (error instanceof AiProviderError) {
       await d1.batch([
         { sql: 'INSERT INTO conversations(role, content, thread_id, user_id) VALUES (?, ?, ?, ?)', params: ['assistant', error.message, threadId, req.user.id] },
-        { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] },
-        { sql: "UPDATE ai_call_logs SET final_response_delivered=0 WHERE correlation_id=? AND provider='groq'", params: [correlationId] }
+        { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] }
       ]);
+      await markAiResponseDelivered(correlationId, false);
       return res.status(502).json({
         error: `${error.message} Código: ${error.errorType}.`,
         errorType: error.errorType,
@@ -1335,9 +1485,9 @@ app.post('/api/ai/chat', authRequired, async (req, res) => {
     });
     await d1.batch([
       { sql: 'INSERT INTO conversations(role, content, thread_id, user_id) VALUES (?, ?, ?, ?)', params: ['assistant', userMessage, threadId, req.user.id] },
-      { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] },
-      { sql: "UPDATE ai_call_logs SET final_response_delivered=0 WHERE correlation_id=? AND provider='groq'", params: [correlationId] }
+      { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [threadId, req.user.id] }
     ]);
+    await markAiResponseDelivered(correlationId, false);
     return res.status(error instanceof RedisStateError ? 503 : 500).json({
       error: `${userMessage} Código: ${errorType}.`,
       errorType,
@@ -1361,6 +1511,12 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
     await pendingState.delete(key);
     return res.status(404).json({ error: 'A conversa vinculada à confirmação não existe mais.' });
   }
+  try {
+    validateToolArguments(pending.name, pending.args);
+  } catch (error) {
+    await pendingState.delete(key);
+    return res.status(400).json({ error: 'A operação pendente não passou pela validação do servidor.', errorType: 'tool_interpretation' });
+  }
   const consumed = await pendingState.consume(key);
   if (!consumed || consumed.userId !== req.user.id || consumed.conversationId !== pending.conversationId) {
     return res.status(410).json({ error: 'Esta confirmação já foi utilizada ou expirou.' });
@@ -1369,13 +1525,50 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
     let result;
     if (pending.name === 'delete_product') {
       const product = await findProduct(pending.args);
-      if (!product) throw new Error('Produto não encontrado.');
-      await d1.batch([
-        { sql: "UPDATE products SET deleted=1, updated_at=datetime('now') WHERE id=?", params: [product.id] },
-        { sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
-          VALUES (?,'product_deleted','ia',?,NULL,'sucesso')`, params: [product.id, JSON.stringify(product)] }
+      if (!product) {
+        const existing = Number.isInteger(pending.args.product_id)
+          ? await db.prepare('SELECT id, name, deleted FROM products WHERE id=?').get(pending.args.product_id)
+          : null;
+        if (Number(existing?.deleted) === 1) {
+          const message = `O produto ${existing.name} já estava excluído do catálogo; nenhuma nova alteração foi feita.`;
+          await invalidateCache();
+          const historySaved = await persistAiMutationOutcome({
+            userId: req.user.id,
+            conversationId: pending.conversationId,
+            message,
+            activityStatements: []
+          });
+          return res.json({
+            ok: true,
+            name: existing.name,
+            message: historySaved ? message : `${message} Não foi possível salvar esta confirmação no histórico.`
+          });
+        }
+        throw new Error('O produto não foi encontrado no catálogo. Nenhuma exclusão foi feita.');
+      }
+      const [mutation, verification] = await d1.batch([
+        { sql: "UPDATE products SET deleted=1, updated_at=datetime('now') WHERE id=? AND deleted=0", params: [product.id] },
+        { sql: 'SELECT id, deleted FROM products WHERE id=?', params: [product.id] }
       ]);
-      result = { ok: true, name: product.name };
+      if (Number(mutation.meta?.changes) !== 1 || Number(verification.results?.[0]?.deleted) !== 1) {
+        throw new Error('A exclusão não foi concluída e verificada. Nenhuma confirmação de sucesso foi enviada.');
+      }
+      const message = `O produto ${product.name} foi excluído do catálogo com sucesso.`;
+      const historySaved = await persistAiMutationOutcome({
+        userId: req.user.id,
+        conversationId: pending.conversationId,
+        message,
+        activityStatements: [{
+          sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
+            VALUES (?,'product_deleted','ia',?,NULL,'sucesso')`,
+          params: [product.id, JSON.stringify(product)]
+        }]
+      });
+      result = {
+        ok: true,
+        name: product.name,
+        message: historySaved ? message : `${message} Não foi possível salvar esta confirmação no histórico.`
+      };
     } else if (pending.name === 'update_product') {
       const product = await findProduct(pending.args);
       if (!product) throw new Error('Produto não encontrado.');
@@ -1413,16 +1606,38 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
         costs: costsSnapshot,
         totalCost: round(costsSnapshot.reduce((sum, cost) => sum + Number(cost.subtotal), 0))
       };
-      await d1.batch([
+      const mutationResults = await d1.batch([
         { sql: `UPDATE products SET name=COALESCE(?, name), description=CASE WHEN ? THEN ? ELSE description END,
           category_id=CASE WHEN ? THEN ? ELSE category_id END, quantity=COALESCE(?, quantity),
-          manual_price=COALESCE(?, manual_price), desired_margin=?, updated_at=datetime('now') WHERE id=?`,
-        params: [name, descriptionChanged ? 1 : 0, descriptionChanged ? description : null, categoryChanged ? 1 : 0, categoryId, quantity, manualPrice, margin, product.id] },
-        { sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
-          VALUES (?,'product_updated','ia',?,?, 'sucesso')`,
-        params: [product.id, JSON.stringify(product), JSON.stringify({ ...activityValues, ...changes })] }
+          manual_price=COALESCE(?, manual_price), desired_margin=?, updated_at=datetime('now') WHERE id=? AND deleted=0`,
+        params: [name, descriptionChanged ? 1 : 0, descriptionChanged ? description : null, categoryChanged ? 1 : 0, categoryId, quantity, manualPrice, margin, product.id] }
       ]);
-      result = { ok: true, name: changes.name || product.name };
+      if (Number(mutationResults[0]?.meta?.changes) !== 1) {
+        throw new Error('A alteração não foi aplicada. Nenhuma confirmação de sucesso foi enviada.');
+      }
+      const updatedProduct = await db.prepare('SELECT id, name, description, category_id, quantity, manual_price, desired_margin FROM products WHERE id=? AND deleted=0').get(product.id);
+      if (!updatedProduct
+        || updatedProduct.name !== (name ?? product.name)
+        || Number(updatedProduct.quantity) !== Number(quantity ?? product.quantity)
+        || Number(updatedProduct.desired_margin) !== margin
+        || (manualPrice !== null && Number(updatedProduct.manual_price) !== manualPrice)
+        || (descriptionChanged && updatedProduct.description !== description)
+        || (categoryChanged && Number(updatedProduct.category_id || 0) !== Number(categoryId || 0))) {
+        throw new Error('A alteração não pôde ser verificada. Nenhuma confirmação de sucesso foi enviada.');
+      }
+      const updatedName = changes.name || product.name;
+      const message = `O produto ${updatedName} foi atualizado com sucesso.`;
+      const historySaved = await persistAiMutationOutcome({
+        userId: req.user.id,
+        conversationId: pending.conversationId,
+        message,
+        activityStatements: [{
+          sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
+            VALUES (?,'product_updated','ia',?,?, 'sucesso')`,
+          params: [product.id, JSON.stringify(product), JSON.stringify({ ...activityValues, ...changes })]
+        }]
+      });
+      result = { ok: true, name: updatedName, message: historySaved ? message : `${message} Não foi possível salvar esta confirmação no histórico.` };
     } else if (pending.name === 'create_product') {
       const args = pending.args;
       const quantity = args.quantity === undefined ? 1 : Number(args.quantity);
@@ -1457,23 +1672,78 @@ app.post('/api/ai/confirm/:id', authRequired, async (req, res) => {
         });
       }
       const costTotal = round(costs.reduce((sum, cost) => sum + Number(cost.value || 0) * Number(cost.quantity || 1), 0));
-      statements.push({
-        sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
-          SELECT id,'product_created','ia',NULL,?,'sucesso' FROM products WHERE identifier=?`,
-        params: [JSON.stringify({ ...args, totalCost: costTotal }), identifier]
+      const createdResults = await d1.batch(statements);
+      if (Number(createdResults[0]?.meta?.changes) !== 1) {
+        throw new Error('O produto não foi criado. Nenhuma confirmação de sucesso foi enviada.');
+      }
+      const createdProduct = await db.prepare('SELECT id, name FROM products WHERE identifier=?').get(identifier);
+      if (!createdProduct || createdProduct.name !== String(args.name).trim()) {
+        throw new Error('A criação não pôde ser verificada. Nenhuma confirmação de sucesso foi enviada.');
+      }
+      const message = `O produto ${createdProduct.name} foi criado com sucesso.`;
+      const historySaved = await persistAiMutationOutcome({
+        userId: req.user.id,
+        conversationId: pending.conversationId,
+        message,
+        activityStatements: [{
+          sql: `INSERT INTO activity(product_id,operation,origin,previous_values,new_values,result)
+            VALUES (?,'product_created','ia',NULL,?,'sucesso')`,
+          params: [createdProduct.id, JSON.stringify({ ...args, totalCost: costTotal })]
+        }]
       });
-      await d1.batch(statements);
-      result = { ok: true, name: args.name };
+      result = { ok: true, name: createdProduct.name, message: historySaved ? message : `${message} Não foi possível salvar esta confirmação no histórico.` };
     }
     await invalidateCache();
     res.json(result);
   } catch (error) {
+    const errorType = error instanceof D1Error ? 'd1_unavailable' : 'tool_execution';
+    const requestId = await recordAiBackendFailure({
+      feature: 'tool_execution',
+      errorType,
+      errorMessage: error.message,
+      model: process.env.GROQ_MODEL || 'not_applicable',
+      conversationId: pending.conversationId
+    });
     if (error instanceof D1Error) {
-      return res.status(503).json({ error: 'Não foi possível aplicar a operação no armazenamento D1.' });
+      try {
+        const remainingSeconds = Math.max(1, Math.ceil((pending.expiresAt - Date.now()) / 1000));
+        await pendingState.save(key, pending, remainingSeconds);
+      } catch (restoreError) {
+        reportAiMonitoringFailure(restoreError, { requestId, feature: 'tool_execution', errorType: 'confirmation_restore_failed' });
+      }
     }
-    res.status(400).json({ error: error.message || 'Não foi possível executar a operação.' });
+    res.status(error instanceof D1Error ? 503 : 400).json({
+      error: error instanceof D1Error
+        ? 'A operação não foi concluída: o armazenamento remoto está indisponível. Tente confirmar novamente.'
+        : error.message || 'A operação não foi concluída.',
+      errorType,
+      requestId
+    });
   }
 });
+
+async function persistAiMutationOutcome({ userId, conversationId, message, activityStatements }) {
+  try {
+    await d1.batch([
+      ...activityStatements,
+      {
+        sql: 'INSERT INTO conversations(role, content, thread_id, user_id) VALUES (?, ?, ?, ?)',
+        params: ['assistant', message, conversationId, userId]
+      },
+      { sql: "UPDATE ai_threads SET updated_at=datetime('now') WHERE id=? AND user_id=?", params: [conversationId, userId] }
+    ]);
+    return true;
+  } catch (error) {
+    await recordAiBackendFailure({
+      feature: 'tool_execution',
+      errorType: 'd1_unavailable',
+      errorMessage: error.message,
+      model: process.env.GROQ_MODEL || 'not_applicable',
+      conversationId
+    });
+    return false;
+  }
+}
 
 app.post('/api/ai/cancel/:id', authRequired, async (req, res) => {
   const key = mutationStateKey(req.params.id);
@@ -1483,7 +1753,14 @@ app.post('/api/ai/cancel/:id', authRequired, async (req, res) => {
     return res.status(404).json({ error: 'Confirmação não encontrada para esta conversa.' });
   }
   await pendingState.delete(key);
-  res.json({ ok: true });
+  const message = 'A operação foi cancelada. Nenhuma alteração foi feita.';
+  const historySaved = await persistAiMutationOutcome({
+    userId: req.user.id,
+    conversationId: pending.conversationId,
+    message,
+    activityStatements: []
+  });
+  res.json({ ok: true, message: historySaved ? message : `${message} Não foi possível salvar esta confirmação no histórico.` });
 });
 
 app.get('/api/admin/ai/monitoring', authRequired, adminRequired, async (req, res) => {
@@ -1496,7 +1773,7 @@ app.get('/api/admin/ai/monitoring', authRequired, adminRequired, async (req, res
       ORDER BY created_at DESC, attempt DESC LIMIT 1`,
     params: [model]
   }));
-  const [statsResult, logsResult, ...modelResults] = await d1.batch([
+  const [statsResult, logsResult, dailyResult, errorResult, ...modelResults] = await d1.batch([
     {
       sql: `SELECT
         SUM(CASE WHEN provider='groq' THEN 1 ELSE 0 END) AS total_calls,
@@ -1505,6 +1782,8 @@ app.get('/api/admin/ai/monitoring', authRequired, adminRequired, async (req, res
         SUM(CASE WHEN provider='groq' AND final_response_delivered=0 THEN 1 ELSE 0 END) AS undelivered_count,
         COALESCE(ROUND(100.0 * SUM(CASE WHEN provider='groq' AND status='success' THEN 1 ELSE 0 END) /
           NULLIF(SUM(CASE WHEN provider='groq' THEN 1 ELSE 0 END), 0), 1), 0) AS success_rate,
+        COALESCE(SUM(CASE WHEN provider='groq' THEN COALESCE(input_tokens, 0) ELSE 0 END), 0) AS input_tokens,
+        COALESCE(SUM(CASE WHEN provider='groq' THEN COALESCE(output_tokens, 0) ELSE 0 END), 0) AS output_tokens,
         COALESCE(SUM(CASE WHEN provider='groq' THEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) ELSE 0 END), 0) AS total_tokens,
         COALESCE(ROUND(AVG(CASE WHEN provider='groq' THEN duration_ms END)), 0) AS average_duration_ms,
         SUM(CASE WHEN provider='groq' AND fallback_used=1 THEN 1 ELSE 0 END) AS fallback_count,
@@ -1532,10 +1811,27 @@ app.get('/api/admin/ai/monitoring', authRequired, adminRequired, async (req, res
         WHERE provider='groq' AND created_at >= datetime('now', '-90 days')
         ORDER BY created_at DESC, attempt DESC LIMIT 300`
     },
+    {
+      sql: `SELECT strftime('%Y-%m-%d', created_at) AS date,
+          COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS input_tokens,
+          COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS output_tokens
+        FROM ai_call_logs WHERE provider='groq' AND created_at >= datetime('now', '-13 days')
+        GROUP BY strftime('%Y-%m-%d', created_at) ORDER BY date ASC`
+    },
+    {
+      sql: `SELECT error_type, COUNT(*) AS count
+        FROM ai_call_logs WHERE status='error' AND error_type IS NOT NULL AND created_at >= datetime('now', '-90 days')
+        GROUP BY error_type ORDER BY count DESC LIMIT 10`
+    },
     ...modelStatements
   ]);
-  const stats = statsResult.results?.[0] || {};
-  const rows = logsResult.results || [];
+  const stats = statsResult.results?.[0];
+  if (!stats || !Array.isArray(logsResult.results) || !Array.isArray(dailyResult.results)
+    || !Array.isArray(errorResult.results) || modelResults.length !== modelStatements.length
+    || modelResults.some(result => !Array.isArray(result.results))) {
+    throw new Error('Cloudflare D1 returned an incomplete result for AI monitoring.');
+  }
+  const rows = logsResult.results;
   const operations = new Map();
   for (const row of rows) {
     if (row.feature === 'chat') {
@@ -1612,6 +1908,8 @@ app.get('/api/admin/ai/monitoring', authRequired, adminRequired, async (req, res
       failedCalls: Number(stats.failed_calls || 0),
       undeliveredResponses: Number(stats.undelivered_count || 0),
       successRate: Number(stats.success_rate || 0),
+      inputTokens: Number(stats.input_tokens || 0),
+      outputTokens: Number(stats.output_tokens || 0),
       totalTokens: Number(stats.total_tokens || 0),
       averageDurationMs: Number(stats.average_duration_ms || 0),
       fallbackCount: Number(stats.fallback_count || 0),
@@ -1623,9 +1921,13 @@ app.get('/api/admin/ai/monitoring', authRequired, adminRequired, async (req, res
       transcriptionModel,
       translationErrors: Number(stats.translation_errors || 0),
       internalErrors: Number(stats.internal_error_count || 0),
+      provider: 'groq',
+      primaryModel: configuredModels[0] || null,
       alert
     },
-    models: modelHealth
+    models: modelHealth,
+    dailyUsage: dailyResult.results,
+    errorBreakdown: errorResult.results
   });
 });
 
@@ -1677,11 +1979,14 @@ app.get('/api/admin/ai/logs', authRequired, adminRequired, async (req, res) => {
       params: [...params, limit, offset]
     }
   ]);
+  if (!countResult.results?.[0] || !Array.isArray(logsResult.results)) {
+    throw new Error('Cloudflare D1 returned an incomplete result for AI log history.');
+  }
   res.json({
-    total: Number(countResult.results?.[0]?.total || 0),
+    total: Number(countResult.results[0].total || 0),
     limit,
     offset,
-    logs: logsResult.results || []
+    logs: logsResult.results
   });
 });
 
@@ -1715,6 +2020,7 @@ app.use(async (error, req, res, next) => {
   if (res.headersSent) return next(error);
   const status = error instanceof D1Error || error instanceof RedisStateError ? 503 : 500;
   const isAiRoute = req.path.startsWith('/api/ai/') || req.path.startsWith('/api/admin/ai/');
+  const isAiMonitoringRoute = req.path.startsWith('/api/admin/ai/');
   const errorType = error instanceof D1Error
     ? 'd1_unavailable'
     : error instanceof RedisStateError
@@ -1724,7 +2030,13 @@ app.use(async (error, req, res, next) => {
   if (isAiRoute) {
     try {
       requestId = await recordAiBackendFailure({
-        feature: req.path.includes('/transcribe') ? 'audio_transcription' : 'chat',
+        feature: isAiMonitoringRoute
+          ? 'monitoring'
+          : req.path.includes('/transcribe')
+            ? 'audio_transcription'
+            : /\/api\/ai\/(confirm|cancel)\//.test(req.path)
+              ? 'tool_execution'
+              : 'chat',
         errorType,
         errorMessage: error.message,
         model: req.path.includes('/transcribe')
@@ -1740,6 +2052,8 @@ app.use(async (error, req, res, next) => {
     ? 'Cloudflare D1 está indisponível; não foi possível persistir a conversa ou o log.'
     : error instanceof RedisStateError
       ? 'Upstash Redis está indisponível; a ferramenta não pôde preparar a confirmação.'
+    : isAiMonitoringRoute
+      ? `Falha ao consultar o monitoramento da IA: ${sanitizeProviderMessage(error.message || 'erro desconhecido')}`
       : isAiRoute
         ? 'Falha interna no processamento da IA. Consulte o monitoramento administrativo.'
         : 'Não foi possível concluir esta solicitação.';
@@ -1771,4 +2085,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { app, start, d1 };
+module.exports = { app, start, d1, pendingState };

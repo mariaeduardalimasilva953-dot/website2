@@ -68,10 +68,10 @@ function PageError({ message, onRetry }) {
 }
 
 class ErrorBoundary extends Component {
-  state = { hasError: false };
+  state = { hasError: false, errorMessage: '' };
 
-  static getDerivedStateFromError() {
-    return { hasError: true };
+  static getDerivedStateFromError(error) {
+    return { hasError: true, errorMessage: error?.message || 'Erro inesperado ao renderizar a página.' };
   }
 
   componentDidCatch(error, info) {
@@ -83,7 +83,7 @@ class ErrorBoundary extends Component {
       return <main className="global-error" role="alert">
         <div className="page-error-icon"><XCircle size={20} /></div>
         <h1>Algo não saiu como esperado</h1>
-        <p>O conteúdo não pôde ser exibido. Tente novamente; nenhum dado cadastrado foi apagado.</p>
+        <p>Falha ao renderizar esta página: {this.state.errorMessage}</p>
         <button className="primary" onClick={() => window.location.reload()}>Tentar novamente</button>
       </main>;
     }
@@ -622,22 +622,16 @@ function AIChat({ conversationId, onConversationCreated, onConversationDeleted }
   const formatDuration = seconds => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
   const confirm = async item => {
     try {
-      await api(`/api/ai/confirm/${item.id}`, { method: 'POST', body: JSON.stringify({ conversationId: item.conversationId || conversationId }) });
+      const result = await api(`/api/ai/confirm/${item.id}`, { method: 'POST', body: JSON.stringify({ conversationId: item.conversationId || conversationId }) });
       setConfirmations(c => c.filter(x => x.id !== item.id));
-      const productName = item.changes?.name || item.target.name;
-      const message = item.operation === 'delete_product'
-        ? `Pronto. O produto ${productName} foi excluído da lista.`
-        : item.operation === 'create_product'
-          ? `Pronto. O produto ${productName} foi criado.`
-          : `Pronto. O produto ${productName} foi atualizado.`;
-      setHistory(h => [...h, { role: 'assistant', content: message }]);
+      setHistory(h => [...h, { role: 'assistant', content: result.message }]);
     } catch (error) { setHistory(h => [...h, { role: 'assistant', content: `Não foi possível concluir a alteração: ${error.message}` }]); }
   };
   const cancel = async item => {
     try {
-      await api(`/api/ai/cancel/${item.id}`, { method: 'POST', body: JSON.stringify({ conversationId: item.conversationId || conversationId }) });
+      const result = await api(`/api/ai/cancel/${item.id}`, { method: 'POST', body: JSON.stringify({ conversationId: item.conversationId || conversationId }) });
       setConfirmations(c => c.filter(x => x.id !== item.id));
-      setHistory(h => [...h, { role: 'assistant', content: 'Tudo bem, a operação foi cancelada e nenhuma alteração foi feita.' }]);
+      setHistory(h => [...h, { role: 'assistant', content: result.message }]);
     } catch (error) { setHistory(h => [...h, { role: 'assistant', content: `Não foi possível cancelar a operação: ${error.message}` }]); }
   };
   const previewChanges = item => {
@@ -887,10 +881,13 @@ function formatMonitorDate(value) {
 
 function AIMonitoringPage() {
   const [summary, setSummary] = useState(null);
+  const [dailyUsage, setDailyUsage] = useState([]);
+  const [errorBreakdown, setErrorBreakdown] = useState([]);
   const [logs, setLogs] = useState([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
   const [filters, setFilters] = useState({ model: '', status: '', errorType: '', provider: '', feature: '', from: '', to: '' });
+  const [modelDraft, setModelDraft] = useState('');
   const [selectedId, setSelectedId] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -908,9 +905,38 @@ function AIMonitoringPage() {
       api(`/api/admin/ai/logs?${query}`)
     ]).then(([monitoring, result]) => {
       if (!active) return;
-      setSummary(monitoring.summary);
+      if (!monitoring || !monitoring.summary || typeof monitoring.summary !== 'object' || !Array.isArray(monitoring.models)) {
+        throw new Error('A API de monitoramento retornou um formato inválido para o resumo ou a lista de modelos.');
+      }
+      const metricFields = [
+        'totalCalls', 'successfulCalls', 'failedCalls', 'undeliveredResponses', 'successRate', 'inputTokens',
+        'outputTokens', 'totalTokens', 'averageDurationMs', 'fallbackCount', 'transcriptionCount',
+        'transcriptionErrors', 'transcriptionAverageDurationMs', 'translationErrors', 'internalErrors'
+      ];
+      if (metricFields.some(field => !Number.isFinite(Number(monitoring.summary[field])))
+        || monitoring.models.some(model => !model || typeof model.model !== 'string' || typeof model.status !== 'string')) {
+        throw new Error('O resumo da API contém métricas ausentes ou inválidas.');
+      }
+      if (!result || !Array.isArray(result.logs) || !Number.isFinite(Number(result.total))) {
+        throw new Error('A API de logs retornou um formato inválido para o histórico de requisições.');
+      }
+      if (!Array.isArray(monitoring.dailyUsage) || !Array.isArray(monitoring.errorBreakdown)) {
+        throw new Error('A API de monitoramento retornou um formato inválido para os gráficos de consumo ou erros.');
+      }
+      if (monitoring.dailyUsage.some(day => !day || !/^\d{4}-\d{2}-\d{2}$/.test(day.date)
+        || !Number.isFinite(Number(day.input_tokens)) || !Number.isFinite(Number(day.output_tokens)))
+        || monitoring.errorBreakdown.some(item => !item || typeof item.error_type !== 'string' || !Number.isFinite(Number(item.count)))
+        || result.logs.some(log => !log || typeof log.id !== 'string' || typeof log.model !== 'string'
+          || typeof log.provider !== 'string' || typeof log.status !== 'string' || !Number.isFinite(Number(log.duration_ms)))) {
+        throw new Error('A API retornou registros ou indicadores malformados; nenhum conteúdo foi renderizado como se fosse válido.');
+      }
+      const normalizedSummary = { ...monitoring.summary };
+      metricFields.forEach(field => { normalizedSummary[field] = Number(normalizedSummary[field]); });
+      setSummary(normalizedSummary);
+      setDailyUsage(monitoring.dailyUsage);
+      setErrorBreakdown(monitoring.errorBreakdown);
       setLogs(result.logs);
-      setTotal(result.total);
+      setTotal(Number(result.total));
       setSelectedId(current => result.logs.some(log => log.id === current) ? current : null);
     }).catch(err => {
       if (active) setError(err.message);
@@ -928,6 +954,7 @@ function AIMonitoringPage() {
   const updateFilter = (key, value) => {
     setOffset(0);
     setFilters(current => ({ ...current, [key]: value }));
+    if (key === 'model') setModelDraft(value);
   };
   const selectedLog = logs.find(log => log.id === selectedId);
   const statusLabels = {
@@ -936,18 +963,27 @@ function AIMonitoringPage() {
     unavailable: 'IA indisponível',
     unknown: 'Aguardando chamadas reais'
   };
-  const modelOptions = [...new Set([...(summary?.models || []).map(model => model.model), filters.model].filter(Boolean))];
+  const modelOptions = [...new Set([...(summary?.models || []).map(model => model.model), ...logs.map(log => log.model), filters.model].filter(Boolean))];
   const errorTypes = [
     'invalid_request', 'model_incompatible', 'invalid_api_key', 'access_denied', 'model_not_found',
     'timeout', 'rate_limit', 'provider_error', 'provider_unavailable', 'empty_response', 'invalid_response',
     'connection_error', 'missing_api_key', 'tool_interpretation', 'tool_execution', 'd1_unavailable', 'internal_error'
   ];
+  const maxDailyTokens = Math.max(1, ...dailyUsage.map(day => Number(day.input_tokens || 0) + Number(day.output_tokens || 0)));
+  const maxErrorCount = Math.max(1, ...errorBreakdown.map(item => Number(item.count || 0)));
 
   return <div className="page ai-monitoring-page">
     <header className="page-header"><div><p>Operação e diagnóstico</p><h1>Monitoramento da IA</h1></div><button className="secondary" onClick={() => setRefreshKey(value => value + 1)}><RefreshCw size={15} />Atualizar</button></header>
-    {error && <div className="ai-monitor-error" role="alert">{error}</div>}
+    {loading && !summary && <PageLoading />}
+    {error && <div className="ai-monitor-error" role="alert">
+      <div><strong>{summary ? 'A atualização do monitoramento falhou' : 'Não foi possível carregar o monitoramento'}</strong><p>{error}</p>
+        {summary && <small>Os dados exibidos podem estar desatualizados.</small>}</div>
+      <button className="secondary" onClick={() => setRefreshKey(value => value + 1)} disabled={loading}><RefreshCw size={15} />Tentar novamente</button>
+    </div>}
+    {!loading && !summary && !error && <div className="ai-monitor-empty-state"><Activity size={20} /><strong>O serviço não retornou dados de monitoramento.</strong><p>Confira a conexão e tente atualizar. Nenhuma operação de IA foi executada por esta tela.</p></div>}
     {summary && <section className={`ai-monitor-status ${summary.status}`} role="status">
-      <div><strong>{statusLabels[summary.status] || statusLabels.unknown}</strong><p>{summary.alert?.message || 'Estado calculado a partir das chamadas reais; nenhuma chamada de teste é executada.'}</p></div>
+      <div><strong>{statusLabels[summary.status] || statusLabels.unknown}</strong><p>{summary.alert?.message || 'Estado calculado a partir das chamadas reais; nenhuma chamada de teste é executada.'}</p>
+        <small>Provedor: {summary.provider || '—'} · Modelo principal: {summary.primaryModel || '—'}</small></div>
       <div className="ai-monitor-last-events">
         <small>{summary.lastSuccessfulCall ? `Último sucesso: ${formatMonitorDate(summary.lastSuccessfulCall)}` : 'Ainda não há sucesso registrado'}</small>
         <small>{summary.lastFailure ? `Última falha: ${formatMonitorDate(summary.lastFailure)}` : 'Ainda não há falhas registradas'}</small>
@@ -958,7 +994,9 @@ function AIMonitoringPage() {
       <Metric label="Chamadas bem-sucedidas" value={summary.successfulCalls.toLocaleString('pt-BR')} icon={Check} tone="green" />
       <Metric label="Chamadas com erro" value={summary.failedCalls.toLocaleString('pt-BR')} icon={XCircle} />
       <Metric label="Taxa de sucesso" value={`${summary.successRate}%`} icon={Activity} />
-      <Metric label="Tokens registrados" value={summary.totalTokens.toLocaleString('pt-BR')} icon={Wallet} />
+      <Metric label="Tokens de entrada" value={summary.inputTokens.toLocaleString('pt-BR')} icon={ArrowDownRight} />
+      <Metric label="Tokens de saída" value={summary.outputTokens.toLocaleString('pt-BR')} icon={ArrowUpRight} />
+      <Metric label="Consumo total" value={summary.totalTokens.toLocaleString('pt-BR')} icon={Wallet} />
       <Metric label="Tempo médio" value={`${summary.averageDurationMs.toLocaleString('pt-BR')} ms`} icon={Clock} />
       <Metric label="Fallbacks acionados" value={summary.fallbackCount.toLocaleString('pt-BR')} icon={RefreshCw} />
       <Metric label="Transcrições Whisper" value={`${summary.transcriptionCount.toLocaleString('pt-BR')} · ${summary.transcriptionErrors} falhas`} icon={Mic} />
@@ -968,6 +1006,30 @@ function AIMonitoringPage() {
       <Metric label="Respostas finais não entregues" value={summary.undeliveredResponses.toLocaleString('pt-BR')} icon={XCircle} />
     </section>}
     {summary && <p className="ai-monitor-note">Tokens somam somente valores retornados pela Groq; chamadas sem métricas de uso aparecem como “—” no detalhe.</p>}
+    {summary && <section className="ai-monitor-visuals">
+      <article className="panel ai-monitor-chart">
+        <div className="panel-head"><div><p>Consumo</p><h3>Tokens por dia · últimos 14 dias</h3></div><small>Entrada e saída</small></div>
+        <div className="ai-monitor-chart-legend"><span><i className="input" />Entrada</span><span><i className="output" />Saída</span></div>
+        {dailyUsage.length ? <div className="ai-monitor-daily-chart">{dailyUsage.map(day => {
+          const input = Number(day.input_tokens || 0);
+          const output = Number(day.output_tokens || 0);
+          return <div className="ai-monitor-daily-row" key={day.date}>
+            <time>{new Date(`${day.date}T00:00:00`).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })}</time>
+            <div className="ai-monitor-stacked-bar" title={`${input.toLocaleString('pt-BR')} entrada · ${output.toLocaleString('pt-BR')} saída`}>
+              <i className="input" style={{ width: `${input / maxDailyTokens * 100}%` }} />
+              <i className="output" style={{ width: `${output / maxDailyTokens * 100}%` }} />
+            </div>
+            <strong>{(input + output).toLocaleString('pt-BR')}</strong>
+          </div>;
+        })}</div> : <p className="ai-monitor-empty">Sem consumo registrado neste período.</p>}
+      </article>
+      <article className="panel ai-monitor-chart">
+        <div className="panel-head"><div><p>Falhas</p><h3>Erros mais frequentes</h3></div><small>Últimos 90 dias</small></div>
+        {errorBreakdown.length ? <div className="ai-monitor-error-chart">{errorBreakdown.map(item => <div className="ai-monitor-error-row" key={item.error_type}>
+          <span>{String(item.error_type).replaceAll('_', ' ')}</span><div><i style={{ width: `${Number(item.count || 0) / maxErrorCount * 100}%` }} /></div><strong>{Number(item.count || 0).toLocaleString('pt-BR')}</strong>
+        </div>)}</div> : <p className="ai-monitor-empty">Nenhum erro registrado no período.</p>}
+      </article>
+    </section>}
     {summary && <section className="panel ai-monitor-models">
       <div className="panel-head"><div><p>Disponibilidade observada</p><h3>Modelos configurados</h3></div><small>Atualizado por chamadas reais, sem sondagem</small></div>
       <div className="ai-monitor-model-grid">{summary.models.map(model => <article key={model.model}>
@@ -979,14 +1041,14 @@ function AIMonitoringPage() {
     <section className="panel ai-monitor-log-panel">
       <div className="panel-head"><div><p>Chamadas reais · retenção de 90 dias</p><h3>Histórico de logs</h3></div><small>{total.toLocaleString('pt-BR')} registros</small></div>
       <div className="ai-monitor-filters">
-        <label>Modelo<select value={filters.model} onChange={event => updateFilter('model', event.target.value)}><option value="">Todos</option>{modelOptions.map(model => <option key={model} value={model}>{model}</option>)}</select></label>
+        <label>Modelo<input list="ai-monitor-model-options" value={modelDraft} placeholder="Todos os modelos" onChange={event => setModelDraft(event.target.value)} onBlur={() => updateFilter('model', modelDraft.trim())} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); updateFilter('model', modelDraft.trim()); } }} /><datalist id="ai-monitor-model-options">{modelOptions.map(model => <option key={model} value={model} />)}</datalist></label>
         <label>Provedor<select value={filters.provider} onChange={event => updateFilter('provider', event.target.value)}><option value="">Todos</option><option value="groq">Groq</option><option value="luxus-backend">Backend Luxus</option></select></label>
         <label>Status<select value={filters.status} onChange={event => updateFilter('status', event.target.value)}><option value="">Todos</option><option value="success">Sucesso</option><option value="error">Erro</option></select></label>
         <label>Tipo de erro<select value={filters.errorType} onChange={event => updateFilter('errorType', event.target.value)}><option value="">Todos</option>{errorTypes.map(type => <option key={type} value={type}>{type.replaceAll('_', ' ')}</option>)}</select></label>
-        <label>Funcionalidade<select value={filters.feature} onChange={event => updateFilter('feature', event.target.value)}><option value="">Todas</option><option value="chat">Conversa</option><option value="audio_transcription">Transcrição Whisper</option><option value="audio_translation">Tradução de áudio</option><option value="tool_interpretation">Interpretação de ferramenta</option><option value="tool_execution">Execução de ferramenta</option></select></label>
+        <label>Funcionalidade<select value={filters.feature} onChange={event => updateFilter('feature', event.target.value)}><option value="">Todas</option><option value="chat">Conversa</option><option value="audio_transcription">Transcrição Whisper</option><option value="audio_translation">Tradução de áudio</option><option value="tool_interpretation">Interpretação de ferramenta</option><option value="tool_execution">Execução de ferramenta</option><option value="monitoring">Monitoramento</option></select></label>
         <label>De<input type="date" value={filters.from} onChange={event => updateFilter('from', event.target.value)} /></label>
         <label>Até<input type="date" value={filters.to} onChange={event => updateFilter('to', event.target.value)} /></label>
-        <button className="text-button ai-monitor-clear" onClick={() => { setOffset(0); setFilters({ model: '', status: '', errorType: '', provider: '', feature: '', from: '', to: '' }); }}>Limpar filtros</button>
+        <button className="text-button ai-monitor-clear" onClick={() => { setOffset(0); setModelDraft(''); setFilters({ model: '', status: '', errorType: '', provider: '', feature: '', from: '', to: '' }); }}>Limpar filtros</button>
       </div>
       {loading && !logs.length ? <PageLoading /> : <div className="ai-monitor-table-wrap">
         <table className="ai-monitor-table">
