@@ -930,7 +930,7 @@ function AIMonitoringPage() {
           || typeof log.provider !== 'string' || typeof log.status !== 'string' || !Number.isFinite(Number(log.duration_ms)))) {
         throw new Error('A API retornou registros ou indicadores malformados; nenhum conteúdo foi renderizado como se fosse válido.');
       }
-      const normalizedSummary = { ...monitoring.summary };
+      const normalizedSummary = { ...monitoring.summary, models: monitoring.models };
       metricFields.forEach(field => { normalizedSummary[field] = Number(normalizedSummary[field]); });
       setSummary(normalizedSummary);
       setDailyUsage(monitoring.dailyUsage);
